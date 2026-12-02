@@ -210,5 +210,10 @@
   "alwaysThinkingEnabled": true,
   "theme": "light",
   "terminalProgressBarEnabled": false,
-  "disableBypassPermissionsMode": true
+  "disableBypassPermissionsMode": true,
+  "modelSettings": {
+    "claude-opus-5-5": {
+      "autoCompactWindow": 900000
+    }
+  }
 }
