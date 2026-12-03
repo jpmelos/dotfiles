@@ -12,9 +12,9 @@
 # / Options:
 # /   --profile <name>  Profile to run as. Selects the
 # /                     `~/.config/opencode-<name>` directory, with its own
-# /                     login, history, and credentials, and the `api_key`,
-# /                     `model`, `mcp_servers`, `permissions`, and
-# /                     `fast_permissions`
+# /                     login, history, and credentials, and the `env_map`,
+# /                     `env_values`, `model`, `mcp_servers`,
+# /                     `permissions`, and `fast_permissions`
 # /                     of that profile in `~/config.json` (default: the
 # /                     organization directory of the project, such as
 # /                     `orgname` for `~/devel/orgname/project`, or the
@@ -115,7 +115,12 @@
 # /     "opencode": {
 # /       "profiles": {
 # /         "username": {
-# /           "api_key": "ok-...",
+# /           "env_map": {
+# /             "OPENCODE_API_KEY": "OPENCODE_API_KEY_USERNAME"
+# /           },
+# /           "env_values": {
+# /             "GITHUB_TOKEN": "op://Vault/GitHub/token"
+# /           },
 # /           "model": "anthropic/claude-opus-4-6",
 # /           "mcp_servers": {
 # /             "server-name": {"type": "local", "command": ["..."]}
@@ -128,7 +133,7 @@
 # /           ]
 # /         },
 # /         "orgname": {
-# /           "api_key": "ok-..."
+# /           "env_map": {"ANTHROPIC_API_KEY": ""}
 # /         }
 # /       }
 # /     }
@@ -143,14 +148,35 @@
 # /   yet, because that is almost always a typo. To start a new profile
 # /   without an entry, create the directory first.
 # /
-# /   One key pays for the session. `api_key` is an OpenCode API key:
-# /   it funds models of the `opencode` provider.
-# /   Without it only the free models are enabled. With `model`, the
-# /   launcher passes it to `run` with `--model` and writes it into the
-# /   profile `opencode.json`, so the interactive interface uses it too.
-# /   Give the full reference in `provider/model#variant` form, such as
-# /   `anthropic/claude-opus-4-6#xhigh`. Without `mcp_servers`, the profile
-# /   keeps the `mcp.servers` object of the origin file.
+# /   The `env_map` and `env_values` objects of a profile set variables
+# /   in the container. Each key names a variable in the container. In
+# /   `env_map`, the value names a variable of the host, and the
+# /   container gets the value of that variable. An empty value names
+# /   the host variable with the same name. In `env_values`, the value
+# /   is the text that the container gets. An `op://` reference
+# /   resolves through `jc get`, so the text can come from 1Password.
+# /   No value goes on the command line.
+# /
+# /   For a container variable, `AGENTS_ADDITIONAL_ENV_VARS` wins over
+# /   `env_values`, and both win over `env_map`. So a value from the
+# /   environment of the host wins over one from the configuration file.
+# /   The launcher skips these entries with a warning:
+# /   - a name that is not a valid variable name
+# /   - a container variable that the launcher or the image sets
+# /   - a container variable that an entry with precedence sets
+# /   - a host variable that the host does not set
+# /
+# /   The launcher sets no API key on its own, so `env_map` or
+# /   `env_values` lists each key that the profile needs. For example,
+# /   `OPENCODE_API_KEY` funds the models of the `opencode` provider.
+# /   Without it, only the free models of that provider are enabled.
+# /
+# /   With `model`, the launcher passes it to `run` with `--model` and
+# /   writes it into the profile `opencode.json`, so the interactive
+# /   interface uses it too. Give the full reference in
+# /   `provider/model#variant` form, such as
+# /   `anthropic/claude-opus-4-6#xhigh`. Without `mcp_servers`, the
+# /   profile keeps the `mcp.servers` object of the origin file.
 # /
 # /   The `mcp_servers` object of a profile replaces the `mcp.servers`
 # /   object in the profile `opencode.json`. The `permissions` list of a
@@ -171,23 +197,15 @@
 # /   the only configuration source, like `--setting-sources=user` for
 # /   Claude Code.
 # /
-# /   An `OPENCODE_API_KEY` variable in the environment takes precedence
-# /   over the `api_key` of the profile. The launcher names the source of
-# /   the key when it comes from the environment, and warns when both are
-# /   present, because the account of the environment key pays for the
-# /   session.
-# /
 # / Environment:
 # /   The launcher reads these variables of the host:
 # /
-# /   OPENCODE_API_KEY   The API key of the session. See `Configuration`.
 # /   AI_DEFAULT_NEXT    The default tracker reference for `/next`. Relayed
 # /                      into the container, where `ai_default_next` prints it.
 # /   AGENTS_ADDITIONAL_ENV_VARS
 # /                      A colon-separated list of variable names to relay
-# /                      into the container with the value of the host. A
-# /                      name that the launcher or the image sets for the
-# /                      container is skipped with a warning.
+# /                      into the container with the value of the host. The
+# /                      rules of `env_map` apply. See `Configuration`.
 # /   RIPGREP_CONFIG_PATH
 # /                      The options file of ripgrep. Relayed when the
 # /                      file is under `~/devel`, where the container can
@@ -366,9 +384,9 @@ TMUX_PANE_STATES_DIR_PREFIX = "/tmp/tmux-pane-states-"
 # source, and the fresh per-run directory holds no such mountpoint.
 CONTAINER_TMUX_PANE_STATES_DIR_PREFIX = "/run/tmux-pane-states-"
 # Variables that the launcher or the image sets for the container, or that
-# the launcher relays on its own. A relay of one of these from
-# `AGENTS_ADDITIONAL_ENV_VARS` would replace the value that the container
-# needs with the value of the host, or pass the variable twice.
+# the launcher relays on its own. An entry for one of these in the `env_map` or
+# the `env_values` of the profile, or in `AGENTS_ADDITIONAL_ENV_VARS`, would
+# replace the value that the container needs, or pass the variable twice.
 RESERVED_ENV_VARS = frozenset(
     {
         "AGENT_BROWSER_EXECUTABLE_PATH",
@@ -376,7 +394,6 @@ RESERVED_ENV_VARS = frozenset(
         "AGENT_PROFILE",
         "AGENT_SHARED_DIR",
         "AI_DEFAULT_NEXT",
-        "OPENCODE_API_KEY",
         "OPENCODE_CONFIG_DIR",
         "OPENCODE_CONFIG",
         "OPENCODE_CONFIG_CONTENT",
@@ -537,7 +554,16 @@ def main():
             paths.user_config_path,
         )
         profile_config = {}
-    opencode_api_key = resolve_opencode_api_key(profile_config, profile)
+    env_values = resolve_profile_text_map(
+        profile_config, profile, "env_values"
+    )
+    # An empty host name in `env_map` names the container variable.
+    env_map = [
+        (container_name, host_name or container_name)
+        for container_name, host_name in resolve_profile_text_map(
+            profile_config, profile, "env_map"
+        )
+    ]
     model = resolve_profile_text_setting(profile_config, profile, "model")
 
     # The pane state directory stays shared with the host. The
@@ -611,7 +637,8 @@ def main():
         project_root=project_root,
         profile=profile,
         project_name=project_name,
-        opencode_api_key=opencode_api_key,
+        env_values=env_values,
+        env_map=env_map,
         docker_image_name=image_spec.name,
         container_name=container_name,
         tui_channel=generate_tui_channel(),
@@ -1239,50 +1266,30 @@ def check_profile_without_entry(
         log(f"Warning: {config_path} has no entry for profile '{profile}'")
 
 
-def resolve_opencode_api_key(profile_config, profile):
-    return resolve_configured_key(
-        profile_config,
-        profile,
-        field="api_key",
-        env_var="OPENCODE_API_KEY",
-        label="OpenCode",
-        empty_log="OpenCode API key: none, paid models stay disabled",
-    )
-
-
-def resolve_configured_key(
-    profile_config, profile, *, field, env_var, label, empty_log
-):
-    key = profile_config.get(field)
-    if key is None:
-        key = ""
-    if not isinstance(key, str):
-        die(f"the `{field}` of profile '{profile}' is not text")
-    # A key pasted into the file or exported in a shell can carry a trailing
-    # newline or spaces, and the API would reject the key with them.
-    key = key.strip()
-
-    # The account of the key that wins pays for the session, so name the
-    # source whenever the environment key is used, not only when it wins over
-    # the key of the profile.
-    from_environment = os.environ.get(env_var, "").strip()
-    if from_environment:
+def resolve_profile_text_map(profile_config, profile, key):
+    # Returns the entries of the `key` object of the profile as `(name, text)`
+    # pairs, in the order given. A profile without `key` gives none. An entry
+    # whose value is not text is skipped with a warning. The names are not
+    # checked here.
+    text_map = profile_config.get(key)
+    if text_map is None:
+        return []
+    if not isinstance(text_map, dict):
         log(
-            f"{label} API key: {env_var} from the environment, "
-            f"for profile '{profile}'"
+            f"Warning: the `{key}` of profile '{profile}' is not a JSON "
+            f"object, `{key}` not set"
         )
-        if key:
+        return []
+    entries = []
+    for name, text in text_map.items():
+        if not isinstance(text, str):
             log(
-                "Warning: the environment key takes precedence over the "
-                f"`{field}` of profile '{profile}'"
+                f"Warning: the `{key}` of profile '{profile}' gives "
+                f"{name} a value that is not text, skipping it"
             )
-        return from_environment
-
-    if key:
-        log(f"{label} API key: `{field}` of profile '{profile}'")
-    else:
-        log(empty_log)
-    return key
+            continue
+        entries.append((name, text))
+    return entries
 
 
 def resolve_profile_text_setting(profile_config, profile, key):
@@ -2752,7 +2759,10 @@ class RunConfig:
     project_root: str
     profile: str
     project_name: str
-    opencode_api_key: str
+    # The `(container_name, value)` pairs of the `env_values` of the profile.
+    env_values: list
+    # The `(container_name, host_name)` pairs of the `env_map` of the profile.
+    env_map: list
     docker_image_name: str
     container_name: str
     tui_channel: str
@@ -2783,6 +2793,9 @@ def build_run_command(harness_args, run_config):
     # at `/tmp`, so the container sees a private `/tmp`. The pane states
     # mount sits outside of it at its own container path.
     home = run_config.paths.home
+    env_args, docker_env_values = container_env_args(
+        run_config.env_values, run_config.env_map
+    )
     run_command = [
         "docker",
         "run",
@@ -2798,7 +2811,7 @@ def build_run_command(harness_args, run_config):
         *git_config_args(home),
         *extra_volume_args(run_config),
         *terminal_args(run_config.harness_print_mode),
-        *additional_env_args(),
+        *env_args,
     ]
 
     # The socket gives the container control of the host, so
@@ -2815,7 +2828,7 @@ def build_run_command(harness_args, run_config):
         *harness_args,
     ]
 
-    return run_command, build_container_env(run_config.opencode_api_key)
+    return run_command, build_container_env(docker_env_values)
 
 
 def container_args(run_config):
@@ -2972,11 +2985,6 @@ def agent_env_args(run_config):
     # read. A name alone relays the value of the host, and Docker leaves the
     # variable out when the host does not set it.
     return [
-        # OpenCode's own API key, which serves the `opencode`
-        # provider. The name alone keeps the value out of the command line.
-        # Without it only the free models are enabled.
-        "--env",
-        "OPENCODE_API_KEY",
         # The default tracker reference for `/next`. The name alone relays
         # the value of the host, and Docker leaves it out when the host does
         # not set it.
@@ -3361,42 +3369,87 @@ def get_timezone():
         return ""
 
 
-def additional_env_args():
-    # Returns the `docker run` arguments that relay the variables named in
-    # `AGENTS_ADDITIONAL_ENV_VARS`, a colon-separated list. The name alone is
-    # passed, so the value stays out of the command line. A name that the list
-    # repeats is relayed once.
-    args = []
-    seen_env_vars = set()
+def container_env_args(env_values, env_map):
+    # Returns the `docker run` arguments that set variables in the container,
+    # and the values that the environment of the `docker` command must hold
+    # for them. The names in `AGENTS_ADDITIONAL_ENV_VARS`, a colon-separated
+    # list, come first, with the same name on both sides, and take the value
+    # of the host. `env_values` follows with `(container_name, value)` pairs.
+    # `env_map` comes last with `(container_name, host_name)` pairs, which
+    # take the value of the host. The first entry for a container name wins.
+    # Only the container name goes on the command line, so the value stays
+    # out of it. Docker reads the value from its own environment under that
+    # name. A host entry that repeats an earlier one is skipped without a
+    # word.
+    #
+    # Each entry is `(container_name, host_name, value)`. An entry of
+    # `env_values` has no host name, and the other entries have no value yet.
+    entries = []
     additional_env_vars = os.environ.get("AGENTS_ADDITIONAL_ENV_VARS", "")
     for additional_env_var in additional_env_vars.split(":"):
         additional_env_var = additional_env_var.strip()
-        if not additional_env_var or additional_env_var in seen_env_vars:
-            continue
-        seen_env_vars.add(additional_env_var)
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", additional_env_var):
+        if additional_env_var:
+            entries.append((additional_env_var, additional_env_var, None))
+    entries += [
+        (container_name, None, value) for container_name, value in env_values
+    ]
+    entries += [
+        (container_name, host_name, None)
+        for container_name, host_name in env_map
+    ]
+
+    args = []
+    docker_env_values = {}
+    # The source of the value of each container variable set so far.
+    sources = {}
+    seen_host_entries = set()
+    for container_name, host_name, value in entries:
+        if host_name is None:
+            source = "`env_values`"
+            names = (container_name,)
+        else:
+            if (container_name, host_name) in seen_host_entries:
+                continue
+            seen_host_entries.add((container_name, host_name))
+            source = f"host variable {host_name}"
+            names = (container_name, host_name)
+        label = f"{container_name} from {source}"
+        invalid_names = [
+            name
+            for name in names
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
+        ]
+        if invalid_names:
             log(
-                f"Warning: {additional_env_var} is not a valid variable name, "
-                "skipping it"
+                f"Warning: {invalid_names[0]} is not a valid variable name, "
+                f"skipping {label}"
             )
             continue
-        if additional_env_var in RESERVED_ENV_VARS:
+        if container_name in RESERVED_ENV_VARS:
             log(
-                f"Warning: {additional_env_var} is set by the launcher "
-                "for the container, skipping it"
+                f"Warning: {container_name} is set by the launcher "
+                f"for the container, skipping {label}"
             )
             continue
-        # Docker leaves out a variable that the host does not set, and the
-        # container would then lack it without a word.
-        if additional_env_var not in os.environ:
+        if container_name in sources:
             log(
-                f"Warning: {additional_env_var} is not set "
-                "on the host, skipping it"
+                f"Warning: {container_name} already comes from "
+                f"{sources[container_name]}, skipping {label}"
             )
             continue
-        log(f"Additional environment variable: {additional_env_var}")
-        args += ["--env", additional_env_var]
-    return args
+        if host_name is not None:
+            if host_name not in os.environ:
+                log(
+                    f"Warning: {host_name} is not set on the host, "
+                    f"skipping {label}"
+                )
+                continue
+            value = os.environ[host_name]
+        log(f"Container environment variable: {label}")
+        sources[container_name] = source
+        docker_env_values[container_name] = value
+        args += ["--env", container_name]
+    return args, docker_env_values
 
 
 def docker_socket_args(home):
@@ -3471,12 +3524,11 @@ def stdin_is_tty():
         return False
 
 
-def build_container_env(opencode_api_key):
+def build_container_env(docker_env_values):
+    # Returns the environment of the `docker` command: the environment of the
+    # launcher, with `docker_env_values` on top.
     env = dict(os.environ)
-    if opencode_api_key:
-        env["OPENCODE_API_KEY"] = opencode_api_key
-    else:
-        env.pop("OPENCODE_API_KEY", None)
+    env.update(docker_env_values)
     return env
 
 
