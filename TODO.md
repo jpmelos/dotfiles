@@ -18,3 +18,6 @@
   background for example, can we stop that from spawning entirely?
 - Print an error message when auto-title fails.
 - Support auto-title model per profile (so I can adjust provider).
+- If an environment variable from `~/config.json` or
+  `AGENTS_ADDITIONAL_ENV_VAR` is unset or targets `RESERVED_ENV_VARS`, make the
+  script fail loudly instead of warning and skipping that environment variable.
