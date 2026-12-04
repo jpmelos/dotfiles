@@ -3,10 +3,11 @@
 // Each load prints a directive and a manifest header as a chat
 // message. The manifest shows each path relative to the project
 // root. The model reads the message and fetches the files with the
-// file tool. Root loads run with the first prompt of each session
-// and combine the `all` and `root` lists. Sibling loads run when a
-// file tool runs and expand the `all` list from the directory of
-// that file and every parent up to the project root.
+// file tool. Each prompt combines the `all` and `root` lists and
+// announces only the files that the session has not received yet.
+// Sibling loads run when a file tool runs and expand the `all` list
+// from the directory of that file and every parent up to the project
+// root. A compaction announces the whole list again.
 
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
@@ -15,10 +16,12 @@ const CONFIG_NAME = "jpenv-agents.json";
 const MANIFEST_TAG = "jpenv-agents manifest";
 // Tell the model to read the listed files with the file tool.
 const DIRECTIVE = "Read the listed files with the file tool when they apply to the task. Skip a file whose complete contents are already in context.";
+// Tell the model to append the new files to the manifest it holds.
+const APPEND_DIRECTIVE = "These files are new since the jpenv-agents manifest that you already received. Append them to that manifest. Read them with the file tool when they apply to the task. Skip a file whose complete contents are already in context.";
 
 // Post one file list as a chat message.
-async function announce(ctx, sessionID, root, files) {
-  const text = DIRECTIVE + "\n" + manifestBlock(root, files);
+async function announce(ctx, sessionID, root, directive, files) {
+  const text = directive + "\n" + manifestBlock(root, files);
   try {
     await ctx.session.synthetic({ sessionID, text, description: text, resume: false });
   } catch {
@@ -179,8 +182,44 @@ async function projectRoot(ctx, sessionID) {
   return process.cwd();
 }
 
-// Seed per-session state from the transcript for later prompts.
-async function ensureSeeded(ctx, state, sessionID) {
+// Collect the file paths from each manifest in one transcript.
+function manifestPaths(messages, root) {
+  const files = new Set();
+  for (const message of messages) {
+    let inManifest = false;
+    for (const line of messageText(message).split("\n")) {
+      if (line.startsWith(MANIFEST_TAG)) {
+        inManifest = true;
+        continue;
+      }
+      if (!inManifest) {
+        continue;
+      }
+      if (!line.startsWith("- ")) {
+        inManifest = false;
+        continue;
+      }
+      const listed = line.slice(2).trim();
+      if (listed) {
+        files.add(path.isAbsolute(listed) ? listed : path.resolve(root, listed));
+      }
+    }
+  }
+  return files;
+}
+
+// Return the announced file set for one session.
+function seenFor(state, sessionID) {
+  let seen = state.injected.get(sessionID);
+  if (!seen) {
+    seen = new Set();
+    state.injected.set(sessionID, seen);
+  }
+  return seen;
+}
+
+// Seed the announced file set from the transcript for one session.
+async function ensureSeeded(ctx, state, sessionID, root) {
   if (state.seeded.has(sessionID)) {
     return;
   }
@@ -194,53 +233,58 @@ async function ensureSeeded(ctx, state, sessionID) {
   if (!Array.isArray(messages)) {
     return;
   }
-  for (const message of messages) {
-    const text = messageText(message);
-    // New manifests carry the header line. Old reports carry the
-    // single line prefix or the retired directive.
-    if (
-      text.includes(MANIFEST_TAG) ||
-      text.includes("jpenv-agents:") ||
-      text.includes("Read each listed file in full")
-    ) {
-      state.rootDone.add(sessionID);
-    }
+  const seen = seenFor(state, sessionID);
+  for (const file of manifestPaths(messages, root)) {
+    seen.add(file);
   }
+}
+
+// Announce the files that one session has not received yet.
+async function announceNew(ctx, state, sessionID, root, matches) {
+  const seen = seenFor(state, sessionID);
+  const fresh = matches.filter((file) => !seen.has(file));
+  if (!fresh.length) {
+    return;
+  }
+  for (const file of fresh) {
+    seen.add(file);
+  }
+  const directive = seen.size === fresh.length ? DIRECTIVE : APPEND_DIRECTIVE;
+  await announce(ctx, sessionID, root, directive, fresh);
+}
+
+// Announce the whole list again, after a compaction dropped it.
+async function announceAll(ctx, state, sessionID) {
+  const root = await projectRoot(ctx, sessionID);
+  const contexts = await readContexts(root);
+  const matches = await expandPatterns([...contexts.all, ...contexts.root], root);
+  if (!matches.length) {
+    return;
+  }
+  const seen = seenFor(state, sessionID);
+  for (const file of matches) {
+    seen.add(file);
+  }
+  await announce(ctx, sessionID, root, DIRECTIVE, matches);
 }
 
 export default {
   id: "jpenv-agents",
   setup: async (ctx) => {
-    const state = { seeded: new Set(), rootDone: new Set(), injected: new Map() };
+    const state = { seeded: new Set(), injected: new Map() };
 
-    // Announce root matches as a chat message for the model to read.
+    // Announce the files that the session has not received yet.
     await ctx.session.hook("prompt", async (event) => {
       const sessionID = event.sessionID;
-      await ensureSeeded(ctx, state, sessionID);
-      if (state.rootDone.has(sessionID)) {
-        return;
-      }
-      state.rootDone.add(sessionID);
       const root = await projectRoot(ctx, sessionID);
+      await ensureSeeded(ctx, state, sessionID, root);
       const contexts = await readContexts(root);
       const combined = [...contexts.all, ...contexts.root];
+      if (!combined.length) {
+        return;
+      }
       const matches = await expandPatterns(combined, root);
-      if (!matches.length) {
-        return;
-      }
-      let seen = state.injected.get(sessionID);
-      if (!seen) {
-        seen = new Set();
-        state.injected.set(sessionID, seen);
-      }
-      const fresh = matches.filter((file) => !seen.has(file));
-      if (!fresh.length) {
-        return;
-      }
-      for (const file of fresh) {
-        seen.add(file);
-      }
-      await announce(ctx, sessionID, root, fresh);
+      await announceNew(ctx, state, sessionID, root, matches);
     });
 
     // Direct the model to sibling matches when a file tool runs.
@@ -254,8 +298,8 @@ export default {
         return;
       }
       const sessionID = event.sessionID;
-      await ensureSeeded(ctx, state, sessionID);
       const root = await projectRoot(ctx, sessionID);
+      await ensureSeeded(ctx, state, sessionID, root);
       const contexts = await readContexts(root);
       if (!contexts.all.length) {
         return;
@@ -263,21 +307,24 @@ export default {
       const absolute = path.isAbsolute(raw) ? raw : path.join(root, raw);
       const dirs = ancestorDirs(root, path.dirname(absolute));
       const matches = await expandPatternsChain(contexts.all, dirs);
-      let seen = state.injected.get(sessionID);
-      if (!seen) {
-        seen = new Set();
-        state.injected.set(sessionID, seen);
-      }
-      const fresh = matches.filter((file) => !seen.has(file));
-      if (!fresh.length) {
-        return;
-      }
-      for (const file of fresh) {
-        seen.add(file);
-      }
-      await announce(ctx, sessionID, root, fresh);
+      await announceNew(ctx, state, sessionID, root, matches);
     });
 
-    return () => {};
+    // A compaction drops the manifest, so announce the whole list again.
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const types = ["session.compaction.ended"];
+        for await (const event of ctx.event.subscribe({ types, signal: controller.signal })) {
+          if (event.type !== "session.compaction.ended") continue;
+          void announceAll(ctx, state, event.data.sessionID);
+        }
+      } catch {
+        // The subscription ends on unload. Nothing to report.
+      }
+    })();
+    return () => {
+      controller.abort();
+    };
   },
 };
