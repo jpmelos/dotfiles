@@ -368,6 +368,11 @@
       "effect": "allow"
     }
   ],
+  "agents": {
+    "plan": {
+      "disabled": true
+    }
+  },
   "websearch": {
     "provider": "exa"
   }
