@@ -334,12 +334,11 @@
 # /   It holds the copy of the origin, and the data, state, and cache
 # /   directories of the tools in the image. The `XDG_DATA_HOME`,
 # /   `XDG_STATE_HOME`, `XDG_CACHE_HOME`, and `npm_config_cache`
-# /   variables name them. The `AGENT_SHARED_DIR` variable names the
-# /   directory where the hook scripts write. Only you can read those.
-# /
-# /   The hooks see tool input and output, which can hold secrets
-# /   from the session. No container sees the `/tmp` directory of
-# /   another container. The directory dies with the container.
+# /   variables name them. The directory `/tmp/shared` is the drop box
+# /   for files that the container writes for the host. Files there can
+# /   hold secrets from the session. Only you can read it. No container
+# /   sees the `/tmp` directory of another container. The directory dies
+# /   with the container.
 # /
 # / tmux:
 # /   The `pane-state` and `chime` scripts write below
@@ -433,14 +432,12 @@ RESERVED_ENV_VARS = frozenset(
         "AGENT_CONTAINER_NAME",
         "AGENT_FAST_PERMISSIONS",
         "AGENT_PROFILE",
-        "AGENT_SHARED_DIR",
         "AI_DEFAULT_NEXT",
         "OPENCODE_CONFIG_DIR",
         "OPENCODE_CONFIG",
         "OPENCODE_CONFIG_CONTENT",
         "OPENCODE_CONFIG_PROJECT_DISABLE",
         "OPENCODE_DB",
-        "OPENCODE_DISABLE_PROJECT_CONFIG",
         "COLORTERM",
         "DOCKER_HOST",
         "FORCE_COLOR",
@@ -448,7 +445,6 @@ RESERVED_ENV_VARS = frozenset(
         "LANG",
         "NO_COLOR",
         "PATH",
-        "PROJECT_NAME",
         "RIPGREP_CONFIG_PATH",
         "TERM",
         "TMUX_PANE",
@@ -650,7 +646,6 @@ def main():
         profile_paths=profile_paths,
         project_root=project_root,
         profile=profile,
-        project_name=project_name,
         env_args=env_args,
         docker_env_values=docker_env_values,
         auto_title=auto_title,
@@ -1209,8 +1204,9 @@ class ProfilePaths:
     # The host directory in `container_tmp_dir` that holds the copy of the
     # origin.
     config_copy_dir: str
-    # The host path where the hook scripts write. The `AGENT_SHARED_DIR`
-    # variable names the same basename under `/tmp` in the container.
+    # The host directory in `container_tmp_dir` that the container sees at
+    # `/tmp/shared`. Files written there reach the host without touching the
+    # project, and the directory dies with the container.
     shared_dir: str
     # The host directory of the user, `TMUX_PANE_STATES_DIR_PREFIX` followed by
     # the user name. See the `tmux` section of the help.
@@ -2203,7 +2199,6 @@ class RunConfig:
     profile_paths: ProfilePaths
     project_root: str
     profile: str
-    project_name: str
     # The `docker run` arguments that set the variables of the `env_values`
     # and `env_map` of the profile and of `AGENTS_ADDITIONAL_ENV_VARS`.
     env_args: list
@@ -2440,12 +2435,9 @@ def agent_env_args(run_config):
         # not set it.
         "--env",
         "AI_DEFAULT_NEXT",
-        # This is used to show the active profile and project in the status
-        # line.
+        # This is used to show the active profile in the status line.
         "--env",
         f"AGENT_PROFILE={run_config.profile}",
-        "--env",
-        f"PROJECT_NAME={run_config.project_name}",
         # This is used to show the container name in the TUI footer.
         "--env",
         f"AGENT_CONTAINER_NAME={run_config.container_name}",
@@ -2454,12 +2446,6 @@ def agent_env_args(run_config):
         # that runs the launcher. Without it, the scripts do nothing.
         "--env",
         "TMUX_PANE",
-        # The hook scripts write their debug output here. Without the
-        # variable, the scripts fall back to a directory named after the user,
-        # and the container user is not the host user. The path names the
-        # per-run `/tmp` directory in the container, not on the host.
-        "--env",
-        "AGENT_SHARED_DIR=/tmp/shared",
         # Terminal configuration.
         "--env",
         "TERM",

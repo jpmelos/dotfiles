@@ -1,16 +1,25 @@
 import { Plugin } from "@opencode/plugin/tui"
 
-// Show the container name in the footer, next to the work area.
-// The launcher sets the name for the container.
+// Show the container and profile names in the footer.
+// The launcher sets both for the container.
 export default Plugin.define({
-  id: "jpenv.container-name",
+  id: "jpenv.status-line",
   setup: (context) => {
     const containerName = (process.env.AGENT_CONTAINER_NAME ?? "").trim()
-    // Without a name there is nothing to show, such as outside a container.
-    if (!containerName) {
+    const profileName = (process.env.AGENT_PROFILE ?? "").trim()
+    const parts: string[] = []
+    if (containerName) {
+      parts.push(`📦 ${containerName}`)
+    }
+    if (profileName) {
+      parts.push(`👤 ${profileName}`)
+    }
+    const label = parts.join(" ")
+    // Without a container or profile there is nothing to show, such as
+    // outside a container.
+    if (!label) {
       return
     }
-    const label = `📦 ${containerName}`
     const removePrompt = context.ui.slot({
       append: "prompt.footer.status",
       render: () => <text fg={context.theme.text.muted}>{label}</text>,
