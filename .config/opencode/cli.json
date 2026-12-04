@@ -4,6 +4,10 @@
   "session": {
     "sidebar": "hide"
   },
+  "tabs": {
+    "mode": "on",
+    "layout": "vertical"
+  },
   "keybinds": {
     "input.submit": "shift+return",
     "input.newline": "return"
