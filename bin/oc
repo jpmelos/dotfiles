@@ -18,7 +18,9 @@
 # /                     of that profile in `~/config.json` (default: the
 # /                     organization directory of the project, such as
 # /                     `orgname` for `~/devel/orgname/project`, or the
-# /                     user name for a project directly under `~/devel`)
+# /                     user name for a project directly under `~/devel`).
+# /                     The profile also selects the projects that the
+# /                     container sees. See `Projects`
 # /   --channel <name>  OpenCode version to install in the image
 # /                     (default: `latest`). Accepts `latest` or a version
 # /                     such as `2.0.26`. The version is part of the image
@@ -83,6 +85,17 @@
 # /   resolve inside it. The launcher refuses to start when it finds
 # /   one.
 # /
+# /   The container sees the projects of two profiles only: the profile
+# /   of the run, and the profile of the user name. An organization
+# /   directory is a directory right below `~/devel` that holds projects,
+# /   such as `orgname` for `~/devel/orgname/project`. The launcher mounts
+# /   an empty, read-only directory over each organization directory
+# /   whose name is not one of these two profiles. The container sees the
+# /   name of a hidden directory, but not its contents. So, for the user
+# /   `jdoe`, the `jdoe` profile sees no project under `~/devel/orgname`,
+# /   and the `orgname` profile sees the projects of both profiles. A
+# /   `--profile` that hides the project itself is an error.
+# /
 # / Project script:
 # /   When the project root holds a `jpenv-container.sh` file, the image
 # /   build runs it at the end. The script runs as the container user, in
@@ -96,9 +109,10 @@
 # /   rebuild of the channel applies to it as well.
 # /
 # /   The file can be a link, such as one into another repository under
-# /   `~/devel`. The target must be a regular file under `~/devel` that
-# /   you own. The image holds the content of the target, and the
-# /   container must not see a file of the host that no mount exposes.
+# /   `~/devel`. The target must be a regular file that you own, under
+# /   `~/devel` and outside of the hidden organization directories. The
+# /   image holds the content of the target, and the container must not
+# /   see a file of the host that no mount exposes.
 # /   The launcher refuses to start when the file breaks one of these
 # /   rules.
 # /
@@ -234,7 +248,8 @@
 # /                      rules of `env_map` apply. See `Configuration`.
 # /   RIPGREP_CONFIG_PATH
 # /                      The options file of ripgrep. Relayed when the
-# /                      file is under `~/devel`, where the container can
+# /                      file is under `~/devel` and outside of the hidden
+# /                      organization directories, where the container can
 # /                      read it. Otherwise the container does not get it,
 # /                      and a warning says so.
 # /   DOCKER_HOST        The daemon of the host. A Unix socket is mounted
@@ -290,9 +305,13 @@
 # /   it.
 # /
 # /   The `~/devel` mount is read-write, and file tools may reach all of
-# /   it, so the agent can edit every repository under `~/devel`, not
-# /   only the project. Only the dotfiles repository is read-only. Move
-# /   a repository that the agent must not touch out of `~/devel`. Each
+# /   it, so the agent can edit every repository that the container sees
+# /   under `~/devel`, not only the project. See `Projects` for the
+# /   repositories that the container sees. Only the dotfiles repository
+# /   is read-only. Move a repository that the agent must not touch out
+# /   of `~/devel`. A hidden organization directory stays hidden only
+# /   below `~/devel`. An `--add-volume` mount can expose it at another
+# /   path, and the Docker socket exposes the whole host. Each
 # /   `--add-volume` mount exposes one more host directory to the agent.
 # /   The mount is read-only unless it ends in `:rw`. The launcher
 # /   mounts the resolved source. It refuses a source that is a link. It
@@ -527,11 +546,14 @@ def main():
 
     options = parse_options(sys.argv[1:], project_name, username)
 
+    profile = options.profile
+    hidden_dirs = resolve_hidden_dirs(paths, project_dirs, profile, username)
+    check_project_is_visible(project_root, hidden_dirs, profile)
+
     # The options are checked before the Docker probe, so a typo in one of
     # them fails without a round trip to the daemon.
     check_docker_is_running()
 
-    profile = options.profile
     container_name = generate_container_name()
     prune_stale_container_tmps()
     container_tmp_dir = create_container_tmp_dir(container_name)
@@ -544,8 +566,10 @@ def main():
 
     log(f"Profile: {profile}")
     log(f"Project: {project_name}")
+    for hidden_dir in hidden_dirs:
+        log(f"Hidden directory: {hidden_dir.path}")
 
-    container_script = read_container_script(project_root, paths)
+    container_script = read_container_script(project_root, paths, hidden_dirs)
 
     user_profiles = load_user_profiles(paths.dotfiles_dir)
     profile_config = find_profile_config(user_profiles, profile)
@@ -636,6 +660,7 @@ def main():
         container_name=container_name,
         harness_print_mode=options.harness_print_mode,
         no_docker_socket=options.no_docker_socket,
+        hidden_dirs=hidden_dirs,
         extra_volumes=extra_volumes,
     )
 
@@ -930,6 +955,71 @@ def strip_leading_path(path, prefix):
     if is_below(path, prefix):
         return path[len(prefix) + 1 :]
     return path
+
+
+@dataclass
+class HiddenDir:
+    # The unresolved path. The container gets an empty mount at this path.
+    path: str
+    # The path with links resolved, for comparisons with other resolved paths.
+    resolved_path: str
+
+
+def resolve_hidden_dirs(paths, project_dirs, profile, username):
+    # Returns the organization directories that the container must not show,
+    # sorted by path. An organization directory is the first component of a
+    # project path with two or more components, such as `orgname` for
+    # `orgname/project`. The profile sees the directory with its own name,
+    # and the directory with the user name. All other organization
+    # directories are hidden.
+    organizations = set()
+    for project_dir in project_dirs:
+        relative_path = strip_leading_path(project_dir.path, paths.devel_dir)
+        organization, separator, _ = relative_path.partition("/")
+        if separator:
+            organizations.add(organization)
+    organizations -= {profile, username}
+
+    hidden_dirs = []
+    for organization in sorted(organizations):
+        path = os.path.join(paths.devel_dir, organization)
+        # `--tmpfs` reads the text after the first `:` as mount options.
+        if ":" in path:
+            die(f"cannot hide {path}, because its path holds a `:`")
+        # `resolve_project_dirs` refuses a link on the way to a project, so
+        # the organization directory is a real directory.
+        hidden_dirs.append(
+            HiddenDir(path=path, resolved_path=os.path.realpath(path))
+        )
+    return hidden_dirs
+
+
+def check_project_is_visible(project_root, hidden_dirs, profile):
+    # A detected profile always sees its project. An explicit `--profile` can
+    # hide it, and the container then starts in an empty directory.
+    for hidden_dir in hidden_dirs:
+        if is_below(project_root, hidden_dir.path):
+            organization = os.path.basename(hidden_dir.path)
+            die(
+                f"profile '{profile}' does not see {hidden_dir.path}, which "
+                f"holds the project {project_root}. Run without --profile, "
+                f"or with --profile {organization}"
+            )
+
+
+def find_hidden_dir(path, resolved_path, hidden_dirs):
+    # Returns the hidden directory that holds the file at `path`, or `None`
+    # when no hidden directory holds it. `resolved_path` is `path` with links
+    # resolved. A hidden directory on either path hides the file.
+    for hidden_dir in hidden_dirs:
+        if (
+            path == hidden_dir.path
+            or is_below(path, hidden_dir.path)
+            or resolved_path == hidden_dir.resolved_path
+            or is_below(resolved_path, hidden_dir.resolved_path)
+        ):
+            return hidden_dir
+    return None
 
 
 # -----------------------------------------------------------------------------
@@ -1662,7 +1752,7 @@ class ContainerScript:
     digest: str
 
 
-def read_container_script(project_root, paths):
+def read_container_script(project_root, paths, hidden_dirs):
     # Returns the `jpenv-container.sh` file of the project, or `None` when the
     # project has none.
     script_path = os.path.join(project_root, CONTAINER_SCRIPT_NAME)
@@ -1671,9 +1761,9 @@ def read_container_script(project_root, paths):
 
     # The file can be a link into another repository. The image holds the
     # content of the target, and the agent can read the image, so a target
-    # outside of `~/devel` would show the agent a file of the host that no
-    # mount exposes. The check limits mistakes. It is not a security boundary,
-    # see the `Security` section of the help.
+    # outside of `~/devel`, or in a hidden directory, would show the agent a
+    # file of the host that no mount exposes. The check limits mistakes. It is
+    # not a security boundary, see the `Security` section of the help.
     resolved_path = os.path.realpath(script_path)
     if not is_below(resolved_path, paths.resolved_devel_dir):
         die(
@@ -1681,6 +1771,13 @@ def read_container_script(project_root, paths):
             f"{paths.devel_dir}. The image would hold a file "
             "that the container "
             "does not see otherwise"
+        )
+    hidden_dir = find_hidden_dir(script_path, resolved_path, hidden_dirs)
+    if hidden_dir is not None:
+        die(
+            f"{script_path} resolves to {resolved_path}, which is inside the "
+            f"hidden directory {hidden_dir.path}. The image would hold a "
+            "file that the container does not see otherwise"
         )
     # See `open_owned_regular_file` for the checks on the target.
     try:
@@ -2123,6 +2220,8 @@ class RunConfig:
     container_name: str
     harness_print_mode: bool
     no_docker_socket: bool
+    # The organization directories that the container does not show.
+    hidden_dirs: list
     # Checked `--add-volume` mounts, in the order given.
     extra_volumes: list = field(default_factory=list)
 
@@ -2151,7 +2250,7 @@ def build_run_command(harness_args, run_config):
         *auto_title_args(run_config.auto_title),
         *settings_args,
         *agent_binary_args(run_config.paths),
-        *ripgrep_config_args(run_config.paths),
+        *ripgrep_config_args(run_config.paths, run_config.hidden_dirs),
         *timezone_args(),
         *git_config_args(home),
         *extra_volume_args(run_config),
@@ -2293,6 +2392,13 @@ def devel_mount_args(run_config):
             "--volume",
             f"{paths.resolved_dotfiles_dir}:{paths.dotfiles_dir}:ro",
         ]
+
+    # Each hidden directory gets an empty, read-only tmpfs over it, so its
+    # projects stay out of the container. Docker sorts the bind mounts and the
+    # tmpfs mounts together, and applies the deeper mount last, so the tmpfs
+    # covers the directory in the `~/devel` mount.
+    for hidden_dir in run_config.hidden_dirs:
+        args += ["--tmpfs", f"{hidden_dir.path}:ro"]
     return args
 
 
@@ -2407,12 +2513,12 @@ def agent_binary_args(paths):
     return args
 
 
-def ripgrep_config_args(paths):
+def ripgrep_config_args(paths, hidden_dirs):
     # Returns the `docker run` arguments that relay `RIPGREP_CONFIG_PATH`, the
     # file that ripgrep reads its options from. The harness shells out to
     # ripgrep for search. The container sees the host only through
-    # the `~/devel` mount, so a file elsewhere is not there, and ripgrep then
-    # prints an error on every call.
+    # the `~/devel` mount, so a file elsewhere, or in a hidden directory, is
+    # not there, and ripgrep then prints an error on every call.
     config_path = os.environ.get("RIPGREP_CONFIG_PATH", "")
     if not config_path:
         return []
@@ -2422,8 +2528,14 @@ def ripgrep_config_args(paths):
     config_path = os.path.abspath(config_path)
     # The path itself must be under the mount, and so must the file that it
     # resolves to. The mount exposes a link, but not a target outside of it.
-    visible = is_below(config_path, paths.devel_dir) and is_below(
-        os.path.realpath(config_path), paths.resolved_devel_dir
+    resolved_config_path = os.path.realpath(config_path)
+    hidden_dir = find_hidden_dir(
+        config_path, resolved_config_path, hidden_dirs
+    )
+    visible = (
+        is_below(config_path, paths.devel_dir)
+        and is_below(resolved_config_path, paths.resolved_devel_dir)
+        and hidden_dir is None
     )
     if not visible or not os.path.isfile(config_path):
         log(
@@ -2599,7 +2711,8 @@ def check_add_volume_target(spec, target, paths, profile_paths):
     # Refuse a target that overlaps a fixed mount in either direction. A
     # target under one shadows part of it, and a target above one shadows it
     # whole. Any overlap with `~/devel` fails here, so an extra read-write
-    # mount cannot bypass the dotfiles read-only overlay.
+    # mount cannot bypass the dotfiles read-only overlay, and an extra mount
+    # cannot replace the empty mount over a hidden directory.
     home = paths.home
     config_dir = f"{home}/.config/opencode"
     git_config_dir = f"{home}/.config/git"
