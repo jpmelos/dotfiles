@@ -11,8 +11,8 @@
 # / Usage: oc [options] [-- harness-args...]
 # / Options:
 # /   --profile <name>  Profile to run as. Selects the
-# /                     `~/.config/opencode-<name>` directory, with its own
-# /                     login, history, and credentials, and the `env_map`,
+# /                     `~/.local/share/opencode-<name>` directory, with its
+# /                     own login, history, and credentials, and the `env_map`,
 # /                     `env_values`, `auto_title`, `model`, `mcp_servers`,
 # /                     `permissions`, and `fast_permissions`
 # /                     of that profile in `~/config.json` (default: the
@@ -58,7 +58,7 @@
 # /   `--standalone` for a private server inside the container. TUI
 # /   flags such as `-s`, `--session`, `-c`, `--continue`, `--prompt`,
 # /   or a directory pass through to it. File tools may read or edit
-# /   anywhere inside the container: the profile `opencode.json` allows
+# /   anywhere inside the container: the origin `opencode.json` allows
 # /   every `external_directory` request, and the host trees the
 # /   container sees read-write are `~/devel` and the read-write
 # /   `--add-volume` mounts.
@@ -105,9 +105,12 @@
 # / Configuration:
 # /   Reads an optional configuration file at `~/config.json` with API
 # /   keys and other configuration, through `jc get`. See `jc --help`
-# /   for the rules on the file. The profile directory
-# /   `~/.config/opencode-<name>` must be a real directory, not a link.
-# /   The launcher refuses to start when it is one.
+# /   for the rules on the file.
+# /
+# /   The profile directory `~/.local/share/opencode-<name>` holds the
+# /   database of the profile, with its login, history, and credentials.
+# /   The container sees the directory at the same path. The directory
+# /   holds nothing else.
 # /
 # /   Configuration format:
 # /   ```
@@ -148,7 +151,7 @@
 # /   is a supported configuration. A detected profile without one
 # /   only warns, and only when the configuration file exists. An
 # /   explicit `--profile` without one is an error
-# /   when the `~/.config/opencode-<name>` directory does not exist
+# /   when the `~/.local/share/opencode-<name>` directory does not exist
 # /   yet, because that is almost always a typo. To start a new profile
 # /   without an entry, create the directory first.
 # /
@@ -188,15 +191,16 @@
 # /   passes the object to the container as JSON text in
 # /   `AGENT_AUTO_TITLE`.
 # /
-# /   Every run copies the origin `opencode.json` into the profile as it
-# /   is, so all profiles share one file. The `model`, `mcp_servers`,
+# /   Every run copies the origin `opencode.json` as it is, so all
+# /   profiles share one file. The `model`, `mcp_servers`,
 # /   and `permissions` of a profile reach the container as JSON text in
 # /   `OPENCODE_CONFIG_CONTENT`. The `fast_permissions` of a profile reach
 # /   it as JSON text in `AGENT_FAST_PERMISSIONS`. Only the names of these
 # /   variables go on the command line, because an MCP server entry can
 # /   hold a token. OpenCode loads `OPENCODE_CONFIG_CONTENT` after the
 # /   origin file. It resolves a relative `{file:...}` reference in that
-# /   text from the project directory, not from the profile directory.
+# /   text from the project directory, not from the configuration
+# /   directory.
 # /
 # /   The `model` of a profile wins over the `model` of the origin file,
 # /   in `run` and in the interactive interface. Give the full reference
@@ -213,10 +217,11 @@
 # /   `name:action:resource` strings. Each entry names an `action` and a
 # /   `resource`.
 # /
-# /   The profile `AGENTS.md` loads as the global instructions file.
+# /   The origin `AGENTS.md` loads as the global instructions file.
 # /   Project configurations stay disabled
-# /   (`OPENCODE_CONFIG_PROJECT_DISABLE=1`), so the profile is the only
-# /   configuration source, like `--setting-sources=user` for Claude Code.
+# /   (`OPENCODE_CONFIG_PROJECT_DISABLE=1`), so the origin and the
+# /   profile settings above are the only configuration sources, like
+# /   `--setting-sources=user` for Claude Code.
 # /
 # / Environment:
 # /   The launcher reads these variables of the host:
@@ -253,35 +258,29 @@
 # /   inside the container.
 # /
 # /   The dotfiles repository holds the scripts that the agent calls and
-# /   the `.config/opencode` directory, the origin, that every run copies
-# /   into the profile directory `~/.config/opencode-<name>`. The
-# /   container sees the profile directory at `~/.config/opencode`. When
-# /   the project is not the dotfiles repository, the container sees that
-# /   repository read-only, so the agent cannot change the origin. The
-# /   launcher refuses to start when the path to the origin goes through
-# /   a link, because a link can lead out of the read-only mount. The
-# /   copy overwrites
-# /   the files that the origin holds, and it mirrors
-# /   the directories that the origin holds, so a file that the agent
-# /   adds to `skills` does not survive the next run. A top-level entry
-# /   that an earlier run installed and that the origin no longer holds
-# /   is removed. The list of installed entries lives in
-# /   `~/.oc-launcher/<profile>/manifest`, which no mount exposes, so
-# /   the agent cannot make a run remove another entry. The lock that
-# /   makes two launches of a profile take turns lives next to it, so
-# /   the agent cannot stall a launch from inside the container. The
-# /   rest of the profile directory is not touched. The `learn` skill
-# /   writes to the origin, so it works only from the dotfiles project.
+# /   the `.config/opencode` directory, the origin. Every run copies the
+# /   origin into `/tmp/<container>/opencode_config`, and the container
+# /   sees that copy at `~/.config/opencode`. When the project is not the
+# /   dotfiles repository, the container sees that repository read-only,
+# /   so the agent cannot change the origin. The launcher refuses to start
+# /   when the path to the origin goes through a link, because a link can
+# /   lead out of the read-only mount. A link inside the origin stays a
+# /   link with the same target in the copy, so the copy never brings a
+# /   host file from outside of the origin into the container. The `learn`
+# /   skill writes to the origin, so it works only from the dotfiles
+# /   project.
 # /
 # /   The container is limited to a number of processes and an amount of
 # /   memory, so a runaway subprocess or a browser cannot take the host
 # /   down. The limits are the `CONTAINER_PIDS_LIMIT` and
 # /   `CONTAINER_MEMORY_LIMIT` constants in this script.
 # /
-# /   The mirror applies to every directory in the origin. `cli.json` in
-# /   the origin sets the interface keybinds; edits made inside the
-# /   interface itself do not survive the next run, like every other
-# /   origin file.
+# /   Each run gets its own copy of the origin, and the copy dies with
+# /   the container. So a change that the agent or the interface makes to
+# /   the copy does not survive the run, and no other run sees it. For
+# /   example, `cli.json` in the origin sets the interface keybinds, and a
+# /   keybind that you change inside the interface is gone at the next
+# /   launch.
 # /
 # /   When the project is the dotfiles repository, the agent can edit the
 # /   scripts that run on the host, such as `bin/oc`, `bin/jc`,
@@ -299,9 +298,10 @@
 # /   mounts the resolved source. It refuses a source that is a link. It
 # /   refuses a source that is not a directory that you own. It refuses
 # /   a target that overlaps a fixed mount or a system path. It refuses
-# /   a source that exposes the launcher state. It refuses a read-write
-# /   source that exposes the dotfiles repository outside of its
-# /   read-only mount.
+# /   a source that exposes the launcher data directory
+# /   `~/.local/share/oc`, which holds the image build locks. It refuses
+# /   a read-write source that exposes the dotfiles repository outside of
+# /   its read-only mount.
 # /
 # /   The image build runs the `jpenv-container.sh` file of the project.
 # /   A cloned repository can commit one, and the agent can write one
@@ -312,11 +312,11 @@
 # /
 # /   Each container gets its own `/tmp` directory. The launcher
 # /   mounts the host directory `/tmp/<container>` at `/tmp`.
-# /   It holds the data, state, and cache directories of the tools in
-# /   the image. The `XDG_DATA_HOME`, `XDG_STATE_HOME`,
-# /   `XDG_CACHE_HOME`, and `npm_config_cache` variables name them. The
-# /   `AGENT_SHARED_DIR` variable names the directory where the hook
-# /   scripts write. Only you can read those.
+# /   It holds the copy of the origin, and the data, state, and cache
+# /   directories of the tools in the image. The `XDG_DATA_HOME`,
+# /   `XDG_STATE_HOME`, `XDG_CACHE_HOME`, and `npm_config_cache`
+# /   variables name them. The `AGENT_SHARED_DIR` variable names the
+# /   directory where the hook scripts write. Only you can read those.
 # /
 # /   The hooks see tool input and output, which can hold secrets
 # /   from the session. No container sees the `/tmp` directory of
@@ -483,29 +483,14 @@ AGENT_BINARIES = (
     "ready",
     "default",
 )
-# Prefix of the temporary files that the atomic writes create next to their
-# target. A launch that dies between the creation and the rename leaves one
-# behind, and the prefix lets the next launch recognize it.
-TEMP_FILE_PREFIX = ".launcher-tmp-"
 # How old a per-run `/tmp` directory gets before a launch removes
 # it, in seconds. The container of an old directory is long gone.
 # A directory with the same container name dies at creation, even
 # when young.
 CONTAINER_TMP_MAX_AGE = 7 * 24 * 60 * 60
-# How many bytes the comparison of two files reads at a time.
-CONTENT_CHUNK_SIZE = 64 * 1024
-# Name of the directory in the home directory that holds the state of the
-# launcher, with one directory per profile inside it. No mount exposes it, so
-# the agent cannot edit what is there. It lives directly below the home
-# directory, while profile directories live below `.config`, so the two never
-# collide.
-LAUNCHER_STATE_DIR_NAME = ".oc-launcher"
-# Name of the file in the state directory of a profile that lists the
-# top-level entries that the last launch copied from the origin, one per line.
-MANIFEST_NAME = "manifest"
-# Name of the file in the state directory of a profile that the launches of
-# the profile lock, so that they prepare the profile directory one at a time.
-LOCK_NAME = "launcher.lock"
+# Name of the directory in the per-run `/tmp` directory that holds the copy of
+# the origin. The container mounts it at `~/.config/opencode`.
+CONFIG_COPY_DIR_NAME = "opencode_config"
 # A Docker repository name holds at most 255 characters. The image name has
 # fixed parts, so the user name part and the project name part are cut to
 # these lengths.
@@ -553,7 +538,6 @@ def main():
     profile_paths = resolve_profile_paths(
         paths.home, username, profile, container_tmp_dir
     )
-    check_origin_dir(paths, profile, profile_paths.profile_dir)
     extra_volumes = resolve_extra_volumes(
         options.add_volumes, paths, profile_paths, project_root
     )
@@ -615,9 +599,9 @@ def main():
     # a script need two images, and the second build takes the layers
     # that both share from the cache. Two channels build in parallel,
     # because each one installs another release. The file lives in
-    # the launcher state directory in the home tree. No mount
-    # exposes it, so the agent cannot touch it.
-    ensure_image_lock_parent(paths.home)
+    # the launcher data directory in the home tree. No mount exposes
+    # it, so the agent cannot touch it.
+    ensure_launcher_data_dir(paths.launcher_data_dir)
     image_spec = ImageSpec(
         name=build_image_name(
             username,
@@ -627,22 +611,13 @@ def main():
         channel=channel,
         dockerfile_path=paths.dockerfile_path,
         home=paths.home,
-        lock_path=(
-            f"{paths.home}/{LAUNCHER_STATE_DIR_NAME}/"
-            f"img-lock-{channel}"
-        ),
+        lock_path=f"{paths.launcher_data_dir}/img-lock-{channel}",
         container_script=container_script,
     )
     ensure_image(options, image_spec)
 
-    prepare_profile_dir(
-        ProfilePrep(
-            origin_dir=paths.origin_dir,
-            profile_dir=profile_paths.profile_dir,
-            state_dir=profile_paths.state_dir,
-            profile=profile,
-        )
-    )
+    prepare_profile_dir(profile_paths.profile_dir)
+    copy_origin(paths.origin_dir, profile_paths.config_copy_dir)
 
     harness_args = build_harness_args(options.harness_args)
 
@@ -763,14 +738,16 @@ class HostPaths:
     devel_dir: str
     resolved_devel_dir: str
     # The dotfiles repository holds the helper scripts, the Dockerfile, and
-    # the origin of the profile directories.
+    # the origin of the OpenCode configuration.
     dotfiles_dir: str
     resolved_dotfiles_dir: str
-    # The directory that every launch copies into the profile directory.
+    # The directory that every launch copies into the per-run `/tmp`
+    # directory.
     origin_dir: str
-    resolved_origin_dir: str
     dockerfile_path: str
     user_config_path: str
+    # The directory that holds the image build locks. No mount exposes it.
+    launcher_data_dir: str
 
 
 def resolve_host_paths():
@@ -819,11 +796,11 @@ def resolve_host_paths():
         dotfiles_dir=dotfiles_dir,
         resolved_dotfiles_dir=resolved_dotfiles_dir,
         origin_dir=origin_dir,
-        resolved_origin_dir=resolved_origin_dir,
         dockerfile_path=os.path.join(
             dotfiles_dir, "references", "ai_containers", "Dockerfile_oc"
         ),
         user_config_path=f"{home}/config.json",
+        launcher_data_dir=f"{home}/.local/share/oc",
     )
 
 
@@ -1132,15 +1109,16 @@ def detect_profile(project_name, username):
 
 @dataclass
 class ProfilePaths:
-    # The directory with the login, history, and credentials of the profile.
-    # It lives below `.config`, next to the `opencode` directory that the
-    # container uses, so a relative link that works on the host works in the
-    # container too. See `copy_tree_into`.
+    # The directory with the database of the profile, which holds its login,
+    # history, and credentials. The container sees it at the same path.
     profile_dir: str
     # The private host directory for one container run, under `/tmp`.
     # The name is the container name. No two runs share it. The
     # container mounts it at `/tmp`.
     container_tmp_dir: str
+    # The host directory in `container_tmp_dir` that holds the copy of the
+    # origin.
+    config_copy_dir: str
     # The host path where the hook scripts write. The `AGENT_SHARED_DIR`
     # variable names the same basename under `/tmp` in the container.
     shared_dir: str
@@ -1150,34 +1128,19 @@ class ProfilePaths:
     # The container path of that directory,
     # `CONTAINER_TMUX_PANE_STATES_DIR_PREFIX` followed by the user name.
     container_pane_states_dir: str
-    # The directory of the profile below `LAUNCHER_STATE_DIR_NAME`, where the
-    # launcher keeps what the agent must not touch: the manifest and the lock.
-    state_dir: str
 
 
 def resolve_profile_paths(home, username, profile, container_tmp_dir):
     return ProfilePaths(
-        profile_dir=f"{home}/.config/opencode-{profile}",
+        profile_dir=f"{home}/.local/share/opencode-{profile}",
         container_tmp_dir=container_tmp_dir,
+        config_copy_dir=f"{container_tmp_dir}/{CONFIG_COPY_DIR_NAME}",
         shared_dir=f"{container_tmp_dir}/shared",
         pane_states_dir=f"{TMUX_PANE_STATES_DIR_PREFIX}{username}",
         container_pane_states_dir=(
             f"{CONTAINER_TMUX_PANE_STATES_DIR_PREFIX}{username}"
         ),
-        state_dir=f"{home}/{LAUNCHER_STATE_DIR_NAME}/{profile}",
     )
-
-
-def check_origin_dir(paths, profile, profile_dir):
-    # The origin is copied into the profile directory. A profile that resolves
-    # to the origin itself would rewrite the origin in place. A profile that
-    # resolves to a directory below the origin would write into the origin and
-    # copy the directory into itself.
-    resolved_profile_dir = os.path.realpath(profile_dir)
-    if resolved_profile_dir == paths.resolved_origin_dir or is_below(
-        resolved_profile_dir, paths.resolved_origin_dir
-    ):
-        die(f"profile '{profile}' resolves into the origin directory")
 
 
 # -----------------------------------------------------------------------------
@@ -1633,11 +1596,10 @@ def remove_container_tmp(path):
         log(f"Warning: cannot remove {path}: {error}")
 
 
-def ensure_image_lock_parent(home):
-    # Creates `~/.oc-launcher` with mode `0700` when absent. The
-    # image lock file lives there. No mount exposes it, so the
-    # agent cannot touch it.
-    directory = f"{home}/{LAUNCHER_STATE_DIR_NAME}"
+def ensure_launcher_data_dir(directory):
+    # Creates `directory` with mode `0700` when absent, and sets that mode on
+    # an existing one. `makedirs` gives the mode only to the last directory,
+    # and its missing parents get the default mode.
     try:
         os.makedirs(directory, mode=0o700, exist_ok=True)
     except OSError as error:
@@ -2044,50 +2006,15 @@ def write_context_script(context_dir, container_script):
 
 
 # -----------------------------------------------------------------------------
-# Profile directory.
+# Profile and configuration directories.
 # -----------------------------------------------------------------------------
 
-# Planted links. The agent can write to the profile directory from inside the
-# container, so any path below it can turn into a link, a FIFO, or a directory
-# that the agent planted, at any moment after a check on that path. A link
-# would redirect a write, a chmod, or a read to a file elsewhere on the host,
-# where the launcher runs as the user. The functions in this section therefore
-# check with `lstat`, open through `open_without_following`, and send content,
-# modes, and times to descriptors instead of paths. Below the top level, the
-# parent directory can turn into a link as well, so the copy holds a
-# descriptor of every directory that it works in, and names entries relative
-# to that descriptor. The top level is the profile directory itself, which the
-# container mounts, so the agent cannot replace it. Each site names this note.
 
-
-@dataclass
-class ProfilePrep:
-    # The directory that is copied into the profile directory.
-    origin_dir: str
-    # The directory with the login, history, and credentials of the profile.
-    profile_dir: str
-    # The directory where the launcher keeps the manifest and the lock of the
-    # profile. No mount exposes it.
-    state_dir: str
-    profile: str
-
-
-def prepare_profile_dir(profile_prep):
-    profile_dir = profile_prep.profile_dir
-    state_dir = profile_prep.state_dir
-
-    # The origin is mirrored into the profile directory, and every check on
-    # the way refuses a link. A profile directory that is a link would fail
-    # deeper in the copy with a message that does not name the link.
-    if os.path.islink(profile_dir):
-        die(
-            f"{profile_dir} is a link, expected a real "
-            "directory. The launcher "
-            "mirrors the origin into it and does not follow links there"
-        )
-
-    # The directory holds credentials and chat history. `makedirs` applies the
-    # mode only to a directory that it creates, so tighten an existing one too.
+def prepare_profile_dir(profile_dir):
+    # Creates the profile directory when absent. It holds credentials and chat
+    # history, so only the user can read it. `makedirs` gives the mode only to
+    # a directory that it creates, so an existing one gets it as well. Its
+    # missing parents get the default mode.
     try:
         os.makedirs(profile_dir, mode=0o700, exist_ok=True)
     except OSError as error:
@@ -2097,390 +2024,18 @@ def prepare_profile_dir(profile_prep):
     except OSError as error:
         log(f"Warning: cannot set the mode of {profile_dir}: {error}")
 
-    # The state directory holds the lock below, and the launch cannot go on
-    # without the lock, so a failure to create it is fatal. `makedirs` applies
-    # the mode to the last directory only, so the parent is created on its own
-    # to get it too. `mkdir` applies the mode only to a directory that it
-    # creates, so tighten an existing one as well.
-    for directory in (os.path.dirname(state_dir), state_dir):
-        try:
-            os.mkdir(directory, 0o700)
-        except FileExistsError:
-            pass
-        except OSError as error:
-            die(f"cannot create {directory}: {error}")
-        try:
-            os.chmod(directory, 0o700)
-        except OSError as error:
-            log(f"Warning: cannot set the mode of {directory}: {error}")
 
-    # Two launches of the same profile at the same time would race. One of
-    # them mirrors a directory while the other has a temporary file in it,
-    # and the mirror removes that file before the rename. The lock makes the
-    # launches take turns. The lock file sits in the state directory, which
-    # no mount exposes, so the agent cannot hold the lock from inside the
-    # container, nor replace the file with something that fails the open.
-    lock_path = f"{state_dir}/{LOCK_NAME}"
-    with file_lock(
-        lock_path,
-        "Waiting for another launch that prepares "
-        f"profile '{profile_prep.profile}'...",
-    ):
-        # The sweep runs inside the lock, so it never removes a file that
-        # another launch is about to rename. The state directory belongs to
-        # this profile alone, so the same lock covers it.
-        for directory in (profile_dir, state_dir):
-            try:
-                remove_stale_temp_files(directory)
-            except OSError as error:
-                log(
-                    "Warning: cannot remove temporary files in "
-                    f"{directory}: {error}"
-                )
-
-        # The profile directory also holds history and credentials, so only
-        # the directories that the origin has are mirrored. The top level is
-        # not.
-        try:
-            copied_names = copy_tree_contents(
-                profile_prep.origin_dir, profile_dir, mirror=False
-            )
-        except OSError as error:
-            die(f"cannot copy {profile_prep.origin_dir}: {error}")
-
-        remove_entries_gone_from_origin(
-            profile_dir, f"{state_dir}/{MANIFEST_NAME}", copied_names
-        )
-
-
-def remove_stale_temp_files(directory):
-    # Removes the temporary files of a launch that died before the rename.
-    # Only the top level of the profile directory needs this sweep, see
-    # `copy_tree_into` for the nested directories. Collect the entries first.
-    # Removal during the scan is undefined.
-    with os.scandir(directory) as entries:
-        stale_paths = [
-            entry.path
-            for entry in entries
-            if entry.name.startswith(TEMP_FILE_PREFIX)
-        ]
-    for stale_path in stale_paths:
-        remove_path(stale_path)
-
-
-def copy_tree_contents(source, destination, *, mirror):
-    # With `mirror`, the destination ends up with the same entries as the
-    # source, and entries that the source does not have are removed. Without
-    # it, the destination keeps its other entries. Returns the names of the
-    # top-level entries that were copied.
-    #
-    # The destination can be a planted link, see the section note above and
-    # `open_directory`. The mode covers only a directory that the `mkdir`
-    # creates.
+def copy_origin(origin_dir, config_copy_dir):
+    # Copies the origin into `config_copy_dir`, which must not exist yet. Its
+    # parent is the per-run `/tmp` directory, which only the user can enter,
+    # and which no container sees before the run. So nothing can plant a link
+    # in the copy during the copy, and a plain copy is safe. A link in the
+    # origin stays a link with the same target, so the copy never brings a
+    # host file from outside of the origin into the container.
     try:
-        os.mkdir(destination, 0o700)
-    except FileExistsError:
-        pass
-    destination_fd = open_directory(destination, destination)
-    try:
-        return copy_tree_into(
-            source, destination_fd, destination, mirror=mirror
-        )
-    finally:
-        os.close(destination_fd)
-
-
-def copy_tree_into(source, destination_fd, destination_path, *, mirror):
-    # Copies the entries of the directory `source` into the directory that
-    # `destination_fd` names. `destination_path` is that directory for
-    # messages only. See `copy_tree_contents` for `mirror`, and the section
-    # note above for the descriptor.
-    source_names = set()
-    with os.scandir(source) as entries:
-        for entry in entries:
-            source_names.add(entry.name)
-            target_path = os.path.join(destination_path, entry.name)
-            target_stat = lstat_entry(entry.name, destination_fd)
-            if entry.is_symlink():
-                # A link that already points to the same place is left alone,
-                # so that a reader that watches the directory sees no change.
-                # A relative target is rebased from the source directory to
-                # the destination directory. The profile lives below `.config`
-                # on the host, at the same depth as the `opencode` directory
-                # in the container, so one relative target works in
-                # both places.
-                # See `resolve_profile_paths`.
-                link_target = os.readlink(entry.path)
-                rebased_target = rebase_link_target(
-                    link_target, os.path.dirname(entry.path), destination_path
-                )
-                if target_stat is not None and stat.S_ISLNK(
-                    target_stat.st_mode
-                ):
-                    if (
-                        os.readlink(entry.name, dir_fd=destination_fd)
-                        == rebased_target
-                    ):
-                        continue
-                if target_stat is not None:
-                    remove_entry(entry.name, destination_fd)
-                os.symlink(rebased_target, entry.name, dir_fd=destination_fd)
-            elif entry.is_dir():
-                if target_stat is not None and not stat.S_ISDIR(
-                    target_stat.st_mode
-                ):
-                    remove_entry(entry.name, destination_fd)
-                copy_directory(
-                    entry.path, entry.name, destination_fd, target_path
-                )
-            else:
-                copy_file_atomically(
-                    entry.path, entry.name, destination_fd, target_path
-                )
-
-    if mirror:
-        # Collect the entries first. Removal during the scan is undefined.
-        stale_names = [
-            name
-            for name in os.listdir(destination_fd)
-            if name not in source_names
-        ]
-        for stale_name in stale_names:
-            remove_entry(stale_name, destination_fd)
-
-    return source_names
-
-
-def rebase_link_target(link_target, source_dir, destination_dir):
-    # Returns `link_target` rebased from `source_dir` to `destination_dir`.
-    # An absolute target stays as it is. A relative target is resolved against
-    # `source_dir` and then expressed relative to `destination_dir`, so the
-    # copy points at the same file from its new place.
-    if os.path.isabs(link_target):
-        return link_target
-    absolute_target = os.path.normpath(os.path.join(source_dir, link_target))
-    return os.path.relpath(absolute_target, destination_dir)
-
-
-def copy_directory(source, name, parent_fd, path):
-    # Mirrors the directory `source` into the entry `name` of the directory
-    # that `parent_fd` names, and gives it the mode and the times of `source`.
-    # `path` is the target for messages only. The mode covers only a directory
-    # that the `mkdir` creates. A link that takes the place of the entry after
-    # the `mkdir` fails the open, see the section note above.
-    try:
-        os.mkdir(name, 0o700, dir_fd=parent_fd)
-    except FileExistsError:
-        pass
-    directory_fd = open_directory(name, path, dir_fd=parent_fd)
-    try:
-        copy_tree_into(source, directory_fd, path, mirror=True)
-        copystat_if_changed(source, directory_fd)
-    finally:
-        os.close(directory_fd)
-
-
-def lstat_entry(name, directory_fd):
-    # Returns the `lstat` result of the entry `name` of the directory that
-    # `directory_fd` names, or `None` when there is no such entry.
-    try:
-        return os.lstat(name, dir_fd=directory_fd)
-    except FileNotFoundError:
-        return None
-
-
-def remove_entry(name, directory_fd):
-    # Removes the entry `name` of the directory that `directory_fd` names,
-    # whatever its type. A link is removed, not followed. `unlink` on a
-    # directory fails with an error that differs between systems, so the type
-    # decides the call.
-    info = os.lstat(name, dir_fd=directory_fd)
-    if stat.S_ISDIR(info.st_mode):
-        shutil.rmtree(name, dir_fd=directory_fd)
-    else:
-        os.unlink(name, dir_fd=directory_fd)
-
-
-def remove_entries_gone_from_origin(
-    profile_dir, manifest_path, installed_names
-):
-    # The top level of the profile directory is not mirrored, so an entry that
-    # the origin no longer holds would stay in the profile forever. The
-    # manifest at `manifest_path` lists the top-level entries that the
-    # previous launch installed, and an entry on it that is not in
-    # `installed_names` is removed. A failure only warns, because the launch
-    # can go on without the removal.
-    #
-    # The manifest sits outside of every mount, so the agent cannot edit it.
-    # A name with a separator would still make the removal reach outside of
-    # the profile directory, so such a name is ignored. That keeps a corrupt
-    # or hand-edited manifest inside the profile directory.
-    try:
-        previous_names = set(read_text(manifest_path).splitlines())
-    except FileNotFoundError:
-        previous_names = set()
-    except (OSError, ValueError) as error:
-        log(f"Warning: cannot read {manifest_path}: {error}")
-        previous_names = set()
-
-    # A name whose removal failed stays on the manifest, so the next launch
-    # tries again.
-    kept_names = set()
-    for stale_name in sorted(previous_names - installed_names):
-        if not is_plain_entry_name(stale_name):
-            log(
-                "Warning: ignoring invalid name "
-                f"{stale_name!r} in {manifest_path}"
-            )
-            continue
-        if not remove_stale_profile_entry(f"{profile_dir}/{stale_name}"):
-            kept_names.add(stale_name)
-
-    manifest_names = installed_names | kept_names
-    if previous_names == manifest_names:
-        return
-    try:
-        write_text_atomically(
-            manifest_path,
-            "".join(f"{name}\n" for name in sorted(manifest_names)),
-        )
+        shutil.copytree(origin_dir, config_copy_dir, symlinks=True)
     except OSError as error:
-        log(f"Warning: cannot write {manifest_path}: {error}")
-
-
-def is_plain_entry_name(name):
-    # Whether `name` is one directory entry, and not a path.
-    return name not in ("", ".", "..") and "/" not in name and "\0" not in name
-
-
-def copy_file_atomically(source, name, directory_fd, path):
-    # Copies the regular file `source` to the entry `name` of the directory
-    # that `directory_fd` names. `path` is the target for messages only.
-    # Another session of the same profile can read the target at any moment,
-    # so it must never see a partial file. A target with the same content is
-    # left in place, so that a reader that watches the file sees no change.
-    #
-    # The target is reached through `directory_fd`, see the section note
-    # above. A link that takes the place of the file after the `lstat` fails
-    # the open, and the rename below then replaces the link itself. A
-    # directory makes the rename fail, so one is removed first.
-    target_stat = lstat_entry(name, directory_fd)
-    if target_stat is not None and stat.S_ISREG(target_stat.st_mode):
-        try:
-            target_handle = open_regular_file(name, dir_fd=directory_fd)
-        except OSError:
-            target_handle = None
-        if target_handle is not None:
-            with target_handle:
-                if has_same_content(source, target_handle):
-                    copystat_if_changed(source, target_handle.fileno())
-                    return
-    elif target_stat is not None and stat.S_ISDIR(target_stat.st_mode):
-        remove_entry(name, directory_fd)
-
-    # The temporary file can turn into a planted link between the creation
-    # and the copy, see the section note above. The content, the mode, and the
-    # times go to the descriptor that `create_temp_file` returned, not to the
-    # name.
-    descriptor, temp_name = create_temp_file(directory_fd)
-    try:
-        # The handle takes the descriptor first, so that a failure in any call
-        # below closes it. A call that ran before the handle existed would
-        # leak the descriptor when it failed.
-        with os.fdopen(descriptor, "wb") as temp_handle:
-            source_stat = os.stat(source)
-            with open(source, "rb") as source_handle:
-                shutil.copyfileobj(source_handle, temp_handle)
-            # The times must go last, and the buffer must be on disk first, or
-            # the close writes the buffer and moves the modification time. The
-            # sync makes the content durable before the rename, so a crash
-            # right after the rename cannot leave an empty file at the target.
-            temp_handle.flush()
-            os.fsync(temp_handle.fileno())
-            os.fchmod(temp_handle.fileno(), stat.S_IMODE(source_stat.st_mode))
-            os.utime(
-                temp_handle.fileno(),
-                ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns),
-            )
-        os.replace(
-            temp_name,
-            name,
-            src_dir_fd=directory_fd,
-            dst_dir_fd=directory_fd,
-        )
-    except BaseException:
-        remove_file(temp_name, dir_fd=directory_fd)
-        raise
-
-
-def create_temp_file(directory_fd):
-    # Creates a private temporary file in the directory that `directory_fd`
-    # names, and returns its descriptor and its name. The name carries the
-    # prefix that `remove_stale_temp_files` looks for. `O_EXCL` makes the open
-    # fail when the name is taken, and another name is tried then.
-    while True:
-        name = f"{TEMP_FILE_PREFIX}{os.urandom(8).hex()}"
-        try:
-            descriptor = os.open(
-                name,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                0o600,
-                dir_fd=directory_fd,
-            )
-        except FileExistsError:
-            continue
-        return descriptor, name
-
-
-def has_same_content(source, target_handle):
-    # Whether the open regular file `target_handle` has the content of
-    # `source`.
-    #
-    # The agent can leave a large file at the target, so the sizes are
-    # compared first, and the content is read in chunks. No step loads a whole
-    # file into memory.
-    target_size = os.fstat(target_handle.fileno()).st_size
-    with open(source, "rb") as source_handle:
-        if os.fstat(source_handle.fileno()).st_size != target_size:
-            return False
-        while True:
-            source_chunk = source_handle.read(CONTENT_CHUNK_SIZE)
-            if source_chunk != target_handle.read(CONTENT_CHUNK_SIZE):
-                return False
-            if not source_chunk:
-                return True
-
-
-def copystat_if_changed(source, descriptor):
-    # Copies the mode and the times of `source` to the file or directory that
-    # `descriptor` names. A change to the modification time is an event for a
-    # watcher, so nothing is written when the metadata already matches.
-    source_stat = os.stat(source)
-    target_stat = os.fstat(descriptor)
-    same_mtime = source_stat.st_mtime_ns == target_stat.st_mtime_ns
-    same_mode = stat.S_IMODE(
-        source_stat.st_mode
-    ) == stat.S_IMODE(target_stat.st_mode)
-    if same_mtime and same_mode:
-        return
-    os.fchmod(descriptor, stat.S_IMODE(source_stat.st_mode))
-    os.utime(descriptor, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
-
-
-def remove_stale_profile_entry(path):
-    # Removes the profile copy of an origin entry that no longer exists. The
-    # top level of the profile directory is not mirrored, so the entries there
-    # need this. A failure only warns, because the launch can go on without
-    # it. Returns whether the path is gone.
-    if not os.path.lexists(path):
-        return True
-    try:
-        remove_path(path)
-    except OSError as error:
-        log(f"Warning: cannot remove {path}: {error}")
-        return False
-    log(f"Removed {path}, the origin does not have it")
-    return True
+        die(f"cannot copy {origin_dir} to {config_copy_dir}: {error}")
 
 
 # -----------------------------------------------------------------------------
@@ -2492,10 +2047,9 @@ def build_harness_args(user_harness_args):
     # Without a subcommand, the launcher runs the interactive TUI with
     # `--standalone`. OpenCode then starts a private server as a child
     # process that ends with the TUI. Without the option, OpenCode starts a
-    # detached background service, and that service writes its password into
-    # the configuration directory, which is the profile directory on the host.
-    # TUI flags such as `-s`, `--session`, `-c`, `--continue`, `--prompt`,
-    # or a directory pass through to it.
+    # detached background service instead. TUI flags such as `-s`,
+    # `--session`, `-c`, `--continue`, `--prompt`, or a directory pass through
+    # to it.
     #
     # An explicit subcommand takes over the harness CLI and passes through
     # verbatim, except that `run` gets `--standalone` below. Headless runs
@@ -2729,12 +2283,11 @@ def devel_mount_args(run_config):
     ]
 
     # The dotfiles repository is the source of the agent scripts and of the
-    # `.config/opencode` directory that every run copies into the profile.
-    # Mount
-    # it read-only over the `~/devel` mount when it is not the project, so the
-    # agent cannot change what the next run installs. Docker applies the
-    # deeper mount last, so the read-only one wins. No project is a link, so
-    # the unresolved paths compare.
+    # `.config/opencode` directory that every run copies. Mount it read-only
+    # over the `~/devel` mount when it is not the project, so the agent cannot
+    # change what the next run installs. Docker applies the deeper mount last,
+    # so the read-only one wins. No project is a link, so the unresolved paths
+    # compare.
     if run_config.project_root != paths.dotfiles_dir:
         args += [
             "--volume",
@@ -2745,31 +2298,29 @@ def devel_mount_args(run_config):
 
 def profile_mount_args(run_config):
     home = run_config.paths.home
-    # The default configuration directory of OpenCode. The mount below puts
-    # the profile directory there, so the harness reads the profile
-    # `opencode.json`, `cli.json`, `skills`, `plugins`, and `AGENTS.md`
-    # without any indirection, exactly like a stock install. The source lives
-    # below `.config` on the host, at the same depth as the target, so a
-    # relative link works in both places. See `copy_tree_into`.
-    config_dir = f"{home}/.config/opencode"
+    profile_paths = run_config.profile_paths
+    profile_dir = profile_paths.profile_dir
     return [
-        # The database of the profile, next to its configuration, so
-        # credentials and history stay per profile too. Without it the
-        # database would live in the unmounted data directory and die with
-        # the container.
+        # The database holds the login, the credentials, and the history of
+        # the profile. Without this mount, the database lives in the per-run
+        # data directory and dies with the container. SQLite keeps its journal
+        # files next to the database, so the mount covers the whole directory.
+        # The container sees the directory at its host path.
         "--env",
-        f"OPENCODE_DB={config_dir}/opencode.db",
+        f"OPENCODE_DB={profile_dir}/opencode.db",
         "--env",
         "OPENCODE_CONFIG_PROJECT_DISABLE=1",
-        # The profile directory is not a link, but a component of the home
-        # directory can be one, so the source is the resolved path, like the
-        # other mount sources under the home directory. See
-        # `prepare_profile_dir` for the check on the directory itself.
+        # A component of the home directory can be a link, so the source is
+        # the resolved path, like the other mount sources under the home
+        # directory.
         "--volume",
-        (
-            f"{os.path.realpath(run_config.profile_paths.profile_dir)}"
-            f":{config_dir}"
-        ),
+        f"{os.path.realpath(profile_dir)}:{profile_dir}",
+        # The default configuration directory of OpenCode gets the per-run
+        # copy of the origin, so the harness reads `opencode.json`,
+        # `cli.json`, `skills`, `plugins`, and `AGENTS.md` without any
+        # indirection, exactly like a stock install.
+        "--volume",
+        f"{profile_paths.config_copy_dir}:{home}/.config/opencode",
     ]
 
 
@@ -3007,7 +2558,7 @@ def parse_add_volume_spec(spec, paths, profile_paths, project_root):
     source = resolve_add_volume_source(spec, raw_source)
     check_add_volume_target(spec, target, paths, profile_paths)
     check_add_volume_dotfiles(spec, source, paths, project_root, read_only)
-    check_add_volume_state(spec, source, profile_paths)
+    check_add_volume_launcher_data(spec, source, paths)
     return ExtraVolume(
         source=source, target=target, read_only=read_only, spec=spec
     )
@@ -3056,6 +2607,7 @@ def check_add_volume_target(spec, target, paths, profile_paths):
         os.path.normpath(paths.devel_dir),
         os.path.normpath(paths.dotfiles_dir),
         os.path.normpath(config_dir),
+        os.path.normpath(profile_paths.profile_dir),
         os.path.normpath(git_config_dir),
         os.path.normpath(profile_paths.container_tmp_dir),
         os.path.normpath(profile_paths.container_pane_states_dir),
@@ -3101,15 +2653,20 @@ def check_add_volume_dotfiles(spec, source, paths, project_root, read_only):
             )
 
 
-def check_add_volume_state(spec, source, profile_paths):
-    # The launcher state holds the manifest and the lock, which no mount
-    # exposes. A source that is the state directory or holds it exposes them,
-    # and a source under it exposes part of them.
-    state = os.path.realpath(profile_paths.state_dir)
-    if source == state or is_below(source, state) or is_below(state, source):
+def check_add_volume_launcher_data(spec, source, paths):
+    # No mount exposes the launcher data directory, so the agent cannot hold
+    # an image build lock and stall every launch. A source that is the
+    # directory or holds it exposes all of it, and a source under it exposes
+    # part of it.
+    data_dir = os.path.realpath(paths.launcher_data_dir)
+    if (
+        source == data_dir
+        or is_below(source, data_dir)
+        or is_below(data_dir, source)
+    ):
         die(
             f"--add-volume {spec!r} source {source} "
-            "exposes the launcher state"
+            "exposes the launcher data directory"
         )
 
 
@@ -3707,8 +3264,7 @@ def file_lock(lock_path, wait_message):
     # `flock` takes an exclusive lock on a read-only descriptor too, so a lock
     # file that other local users can open lets any of them stall every
     # launch. The mode keeps the file private. `os.open` applies it only to a
-    # file that it creates, so tighten an existing one as well. The lock
-    # lives in the launcher state directory, which no mount exposes.
+    # file that it creates, so tighten an existing one as well.
     try:
         descriptor, _ = open_owned_regular_file(
             lock_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600
@@ -3785,118 +3341,9 @@ def ensure_directory(path, mode):
     return info
 
 
-def open_without_following(path, *, dir_fd=None):
-    # Opens `path` for reading and returns the descriptor. With `dir_fd`, a
-    # relative `path` names an entry of the directory that `dir_fd` names.
-    # `O_NOFOLLOW` makes a link at the path fail the open, so the descriptor
-    # names what is at the path, and not what a link points to. `O_NONBLOCK`
-    # makes the open of a FIFO return at once instead of waiting for a writer,
-    # so the caller can check the type and reject it. A regular file and a
-    # directory ignore the flag. The error for a link is `ELOOP`, whose text
-    # says nothing about the path, so that one is raised again with a message
-    # that names the link. Every failure is an `OSError`, like any other
-    # failure of a read.
-    try:
-        return os.open(
-            path,
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-            dir_fd=dir_fd,
-        )
-    except OSError as error:
-        if error.errno == errno.ELOOP:
-            raise OSError(
-                errno.ELOOP,
-                f"{path} is a link, and the launcher does not follow links "
-                "there. Remove it",
-            ) from error
-        raise
-
-
-def open_directory(name, path, *, dir_fd=None):
-    # Opens the directory `name` and returns the descriptor. With `dir_fd`, a
-    # relative `name` is an entry of the directory that `dir_fd` names. `path`
-    # is the full path, for messages only. `O_NOFOLLOW` makes a link fail the
-    # open, and `O_DIRECTORY` makes anything that is not a directory fail it,
-    # so the descriptor names a real directory. The error for a link is
-    # `ELOOP`, whose text says nothing about the path, so that one is raised
-    # again with a message that names the link.
-    try:
-        return os.open(
-            name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd
-        )
-    except OSError as error:
-        if error.errno == errno.ELOOP:
-            raise OSError(
-                errno.ELOOP,
-                f"{path} is a link, expected a real directory. The launcher "
-                "does not follow links there. Remove it",
-            ) from error
-        raise
-
-
-def open_regular_file(path, *, dir_fd=None):
-    # Opens `path` for reading and returns a binary handle. Anything that is
-    # not a regular file fails. See `open_without_following` for the open and
-    # for `dir_fd`.
-    descriptor = open_without_following(path, dir_fd=dir_fd)
-    try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise OSError(errno.EINVAL, "not a regular file", path)
-        return os.fdopen(descriptor, "rb")
-    except BaseException:
-        os.close(descriptor)
-        raise
-
-
 def read_text(path):
     with open(path, encoding="utf-8") as handle:
         return handle.read()
-
-
-def write_text_atomically(path, content, mode_source=None):
-    # With `mode_source`, the file gets the mode of that path. Without it, the
-    # file keeps the private mode that `mkstemp` gives it. The mode goes to the
-    # descriptor, not to the path, because the temporary path can turn into a
-    # planted link. See the note of the `Profile directory` section. The sync
-    # makes the content durable before the rename, so a crash right after the
-    # rename cannot leave an empty file at the target.
-    directory = os.path.dirname(path) or "."
-    descriptor, temp_path = tempfile.mkstemp(
-        dir=directory, prefix=TEMP_FILE_PREFIX
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-            if mode_source is not None:
-                mode = stat.S_IMODE(os.stat(mode_source).st_mode)
-                os.fchmod(handle.fileno(), mode)
-        os.replace(temp_path, path)
-    except BaseException:
-        remove_file(temp_path)
-        raise
-
-
-def write_json_file(path, data, mode_source=None):
-    # A JSON file can spell a lone surrogate as an escape, and the parser turns
-    # that into a character that UTF-8 cannot encode. Such a value falls back
-    # to escapes for every character outside of ASCII, so the write succeeds.
-    text = json.dumps(data, indent=2, ensure_ascii=False)
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        text = json.dumps(data, indent=2, ensure_ascii=True)
-    write_text_atomically(path, text + "\n", mode_source)
-
-
-def remove_file(path, *, dir_fd=None):
-    # With `dir_fd`, a relative `path` names an entry of the directory that
-    # `dir_fd` names.
-    try:
-        os.unlink(path, dir_fd=dir_fd)
-    except FileNotFoundError:
-        pass
 
 
 def remove_path(path):
