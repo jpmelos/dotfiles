@@ -16,11 +16,12 @@
 # /                     `env_values`, `auto_title`, `model`, `mcp_servers`,
 # /                     `permissions`, and `fast_permissions`
 # /                     of that profile in `~/config.json` (default: the
-# /                     organization directory of the project, such as
-# /                     `orgname` for `~/devel/orgname/project`, or the
-# /                     user name for a project directly under `~/devel`).
-# /                     The profile also selects the projects that the
-# /                     container sees. See `Projects`
+# /                     profile directory that holds the current directory,
+# /                     such as `orgname` for `~/devel/orgname/project` or
+# /                     `~/devel/orgname`; the user name for a project
+# /                     directly under `~/devel` and for every other
+# /                     directory). The profile also selects the projects
+# /                     that the container sees. See `Projects`
 # /   --channel <name>  OpenCode version to install in the image
 # /                     (default: `latest`). Accepts `latest` or a version
 # /                     such as `2.0.26`. The version is part of the image
@@ -74,27 +75,32 @@
 # /   the profile.
 # /
 # / Projects:
-# /   A project is a directory that `list_project_dirs` reports. The
-# /   current directory must be the project root or any directory below
-# /   it. Both cases behave the same: the profile comes from the root,
-# /   and the container starts in the root. A run from outside any project
-# /   is an error. `~/devel`, every project, and every directory between
-# /   the two must be real directories, not links. The container sees
-# /   `~/devel` through one
-# /   mount, and a link whose target is outside of that mount does not
-# /   resolve inside it. The launcher refuses to start when it finds
-# /   one.
+# /   A project is a directory that `list_project_dirs` reports. When the
+# /   current directory is the project root or any directory below it,
+# /   the container starts in the root. When the current directory is not
+# /   inside a project, the container starts in the current directory when
+# /   that directory is under `~/devel`, and in `~/devel` otherwise. The
+# /   profile defaults to the user name. A directory under `~/devel` whose
+# /   first component is not a project selects that component as the
+# /   profile, so `~/devel/orgname/project` and `~/devel/orgname` select
+# /   `orgname`. A project directly under `~/devel`, and a directory below
+# /   one, keeps the user name.
+# /   `~/devel`, every project, and every directory between the two must
+# /   be real directories, not links. The container sees `~/devel` through
+# /   one mount, and a link whose target is outside of that mount does not
+# /   resolve inside it. The launcher refuses to start when it finds one.
 # /
 # /   The container sees the projects of two profiles only: the profile
 # /   of the run, and the profile of the user name. An organization
-# /   directory is a directory right below `~/devel` that holds projects,
-# /   such as `orgname` for `~/devel/orgname/project`. The launcher mounts
+# /   directory is a directory right below `~/devel` that holds projects
+# /   and is not itself a project, such as `orgname` for
+# /   `~/devel/orgname/project`. The launcher mounts
 # /   an empty, read-only directory over each organization directory
 # /   whose name is not one of these two profiles. The container sees the
 # /   name of a hidden directory, but not its contents. So, for the user
 # /   `jdoe`, the `jdoe` profile sees no project under `~/devel/orgname`,
 # /   and the `orgname` profile sees the projects of both profiles. A
-# /   `--profile` that hides the project itself is an error.
+# /   `--profile` that hides the working directory is an error.
 # /
 # / Project script:
 # /   When the project root holds a `jpenv-container.sh` file, the image
@@ -536,15 +542,14 @@ def main():
     project_dirs = resolve_project_dirs(
         list_project_dirs(paths.dotfiles_dir), paths.devel_dir
     )
-    project_root = resolve_current_project_root(paths, project_dirs)
-    # The project name is the path relative to `~/devel`.
-    project_name = strip_leading_path(project_root, paths.devel_dir)
+    launch = resolve_launch_context(paths, project_dirs)
+    detection = detect_profile(paths, launch, username, project_dirs)
 
-    options = parse_options(sys.argv[1:], project_name, username)
+    options = parse_options(sys.argv[1:], detection)
 
     profile = options.profile
     hidden_dirs = resolve_hidden_dirs(paths, project_dirs, profile, username)
-    check_project_is_visible(project_root, hidden_dirs, profile)
+    check_launch_is_visible(launch.workdir, hidden_dirs, profile)
 
     # The options are checked before the Docker probe, so a typo in one of
     # them fails without a round trip to the daemon.
@@ -557,15 +562,21 @@ def main():
         paths.home, username, profile, container_tmp_dir
     )
     extra_volumes = resolve_extra_volumes(
-        options.add_volumes, paths, profile_paths, project_root
+        options.add_volumes, paths, profile_paths, launch.project_root
     )
 
     log(f"Profile: {profile}")
-    log(f"Project: {project_name}")
+    if launch.project_name is not None:
+        log(f"Project: {launch.project_name}")
+    log(f"Working directory: {launch.workdir}")
     for hidden_dir in hidden_dirs:
         log(f"Hidden directory: {hidden_dir.path}")
 
-    container_script = read_container_script(project_root, paths, hidden_dirs)
+    container_script = None
+    if launch.project_root is not None:
+        container_script = read_container_script(
+            launch.project_root, paths, hidden_dirs
+        )
 
     user_profiles = load_user_profiles(paths.dotfiles_dir)
     profile_config = find_profile_config(user_profiles, profile)
@@ -626,7 +637,7 @@ def main():
         name=build_image_name(
             username,
             channel,
-            project_name if container_script is not None else None,
+            launch.project_name if container_script is not None else None,
         ),
         channel=channel,
         dockerfile_path=paths.dockerfile_path,
@@ -644,7 +655,8 @@ def main():
     run_config = RunConfig(
         paths=paths,
         profile_paths=profile_paths,
-        project_root=project_root,
+        project_root=launch.project_root,
+        workdir=launch.workdir,
         profile=profile,
         env_args=env_args,
         docker_env_values=docker_env_values,
@@ -908,20 +920,62 @@ def find_link_component(devel_dir, relative_project_dir):
     return None
 
 
-def resolve_current_project_root(paths, project_dirs):
-    # Everything that follows works on the project root. A run from a
-    # subdirectory of the project must behave like a run from the root.
+@dataclass
+class LaunchContext:
+    # The current directory as the container sees it, or `None` when it is
+    # outside of the `~/devel` mount.
+    current_container_path: str | None
+    # The root of the project that holds the current directory, or `None`
+    # when the current directory is not inside a project.
+    project_root: str | None
+    # The directory where the container starts.
+    workdir: str
+    # The project path relative to `~/devel`, or `None` when there is no
+    # project.
+    project_name: str | None
+
+
+def resolve_launch_context(paths, project_dirs):
+    # Everything that follows works on the workdir. A run from a
+    # subdirectory of a project must behave like a run from the root, and a
+    # run from outside a project must still name a directory that the
+    # container sees.
     try:
         current_dir = os.path.realpath(os.getcwd())
     except OSError as error:
         die(f"cannot read the current directory: {error}")
+    current_container_path = map_to_container_path(current_dir, paths)
     project_root = find_project_root(current_dir, project_dirs)
-    if project_root is None:
-        die(
-            f"{current_dir} is inside no project. Run from a project "
-            f"directory under {paths.devel_dir}"
+    if project_root is not None:
+        workdir = project_root
+        project_name = strip_leading_path(project_root, paths.devel_dir)
+    elif current_container_path is not None:
+        workdir = current_container_path
+        project_name = None
+    else:
+        # The container sees `~/devel` but not the current directory.
+        workdir = paths.devel_dir
+        project_name = None
+    return LaunchContext(
+        current_container_path=current_container_path,
+        project_root=project_root,
+        workdir=workdir,
+        project_name=project_name,
+    )
+
+
+def map_to_container_path(path, paths):
+    # Return the path that the container uses for the resolved `path`, or
+    # `None` when `path` is outside of `~/devel`. The `~/devel` mount exposes
+    # the unresolved path, so the tail below the resolved directory joins the
+    # unresolved one.
+    if path == paths.resolved_devel_dir:
+        return paths.devel_dir
+    if is_below(path, paths.resolved_devel_dir):
+        return os.path.join(
+            paths.devel_dir, path[len(paths.resolved_devel_dir) + 1 :]
         )
-    return project_root
+    return None
 
 
 def find_project_root(current_dir, project_dirs):
@@ -964,14 +1018,18 @@ def resolve_hidden_dirs(paths, project_dirs, profile, username):
     # Returns the organization directories that the container must not show,
     # sorted by path. An organization directory is the first component of a
     # project path with two or more components, such as `orgname` for
-    # `orgname/project`. The profile sees the directory with its own name,
-    # and the directory with the user name. All other organization
-    # directories are hidden.
+    # `orgname/project`, when that component is not a direct project. The
+    # profile sees the directory with its own name, and the directory with
+    # the user name. All other organization directories are hidden.
+    project_names = {
+        strip_leading_path(project_dir.path, paths.devel_dir)
+        for project_dir in project_dirs
+    }
     organizations = set()
     for project_dir in project_dirs:
         relative_path = strip_leading_path(project_dir.path, paths.devel_dir)
         organization, separator, _ = relative_path.partition("/")
-        if separator:
+        if separator and organization not in project_names:
             organizations.add(organization)
     organizations -= {profile, username}
 
@@ -989,16 +1047,16 @@ def resolve_hidden_dirs(paths, project_dirs, profile, username):
     return hidden_dirs
 
 
-def check_project_is_visible(project_root, hidden_dirs, profile):
-    # A detected profile always sees its project. An explicit `--profile` can
+def check_launch_is_visible(workdir, hidden_dirs, profile):
+    # A detected profile always sees its workdir. An explicit `--profile` can
     # hide it, and the container then starts in an empty directory.
     for hidden_dir in hidden_dirs:
-        if is_below(project_root, hidden_dir.path):
+        if workdir == hidden_dir.path or is_below(workdir, hidden_dir.path):
             organization = os.path.basename(hidden_dir.path)
             die(
                 f"profile '{profile}' does not see {hidden_dir.path}, which "
-                f"holds the project {project_root}. Run without --profile, "
-                f"or with --profile {organization}"
+                f"holds the working directory {workdir}. Run without "
+                f"--profile, or with --profile {organization}"
             )
 
 
@@ -1025,7 +1083,8 @@ def find_hidden_dir(path, resolved_path, hidden_dirs):
 @dataclass
 class Options:
     profile: str = ""
-    # Whether the profile came from the project instead of from `--profile`.
+    # Whether the profile came from the launch directory instead of from
+    # `--profile`.
     profile_detected: bool = False
     channel: str = DEFAULT_OPENCODE_VERSION
     process_output: bool = False
@@ -1040,7 +1099,7 @@ class Options:
     add_volumes: list[str] = field(default_factory=list)
 
 
-def parse_options(argv, project_name, username):
+def parse_options(argv, detection):
     options = Options()
 
     # A repeated value option would win silently over the first one, so
@@ -1132,18 +1191,15 @@ def parse_options(argv, project_name, username):
         die(f"Invalid channel name '{options.channel}'")
 
     options.profile_detected = not options.profile
-    profile_source = ""
     if options.profile_detected:
-        options.profile, profile_source = detect_profile(
-            project_name, username
-        )
+        options.profile = detection.profile
     # The profile becomes part of a directory name, so it must stay a single
     # path component without a leading dot or hyphen.
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}", options.profile):
         if options.profile_detected:
             die(
                 f"Invalid profile name '{options.profile}' detected from "
-                f"{profile_source}. Use --profile to choose another one"
+                f"{detection.source}. Use --profile to choose another one"
             )
         die(f"Invalid profile name '{options.profile}'")
 
@@ -1176,15 +1232,52 @@ def scan_harness_args(harness_args):
     return False, json_output
 
 
-def detect_profile(project_name, username):
-    # Returns the profile and a description of where it came from, for
-    # messages. A project inside an organization directory, such as
-    # `orgname/project`, takes the organization as its profile. A top-level
-    # project takes the user name.
-    first_component, separator, _ = project_name.partition("/")
-    if separator:
-        return first_component, "the project"
-    return username, "the user name"
+@dataclass
+class ProfileDetection:
+    # The profile name and a description of where it came from, for messages.
+    profile: str
+    source: str
+
+
+def detect_profile(paths, launch, username, project_dirs):
+    # A project inside an organization directory, such as
+    # `orgname/project`, takes the organization as its profile. A project
+    # directly under `~/devel` takes the user name, and so does a directory
+    # below one. Outside a project, the first component below `~/devel`
+    # names the profile, unless that component is a direct project or the
+    # `~/devel` root itself.
+    if launch.project_root is not None and launch.project_name is not None:
+        first_component, separator, _ = launch.project_name.partition("/")
+        if separator and not is_direct_project(
+            paths, project_dirs, first_component
+        ):
+            return ProfileDetection(
+                first_component, f"the project {launch.project_root}"
+            )
+        return ProfileDetection(username, "the user name")
+    current_container_path = launch.current_container_path
+    if (
+        current_container_path is not None
+        and current_container_path != paths.devel_dir
+    ):
+        relative_path = strip_leading_path(
+            current_container_path, paths.devel_dir
+        )
+        first_component, _, _ = relative_path.partition("/")
+        if first_component and not is_direct_project(
+            paths, project_dirs, first_component
+        ):
+            return ProfileDetection(
+                first_component,
+                f"the directory {paths.devel_dir}/{first_component}",
+            )
+    return ProfileDetection(username, "the user name")
+
+
+def is_direct_project(paths, project_dirs, name):
+    # Whether `~/devel/<name>` is a project with no organization directory.
+    path = os.path.join(paths.devel_dir, name)
+    return any(project_dir.path == path for project_dir in project_dirs)
 
 
 # -----------------------------------------------------------------------------
@@ -2197,7 +2290,9 @@ def has_cli_option(args, names):
 class RunConfig:
     paths: HostPaths
     profile_paths: ProfilePaths
-    project_root: str
+    project_root: str | None
+    # The directory where the container starts.
+    workdir: str
     profile: str
     # The `docker run` arguments that set the variables of the `env_values`
     # and `env_map` of the profile and of `AGENTS_ADDITIONAL_ENV_VARS`.
@@ -2373,7 +2468,7 @@ def devel_mount_args(run_config):
         "--volume",
         f"{paths.resolved_devel_dir}:{paths.devel_dir}",
         "--workdir",
-        run_config.project_root,
+        run_config.workdir,
     ]
 
     # The dotfiles repository is the source of the agent scripts and of the
