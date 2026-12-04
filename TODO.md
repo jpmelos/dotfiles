@@ -9,7 +9,3 @@
 - Why do we need `OPENCODE_TUI_CHANNEL` at all? Why do tabs appear across runs?
   Is there another way? If this is because of some server running in the
   background for example, can we stop that from spawning entirely?
-- If an environment variable from `~/config.json` or
-  `AGENTS_ADDITIONAL_ENV_VARS` is unset or targets `RESERVED_ENV_VARS`, make
-  the script fail loudly instead of warning and skipping that environment
-  variable.

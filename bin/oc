@@ -164,11 +164,14 @@
 # /   For a container variable, `AGENTS_ADDITIONAL_ENV_VARS` wins over
 # /   `env_values`, and both win over `env_map`. So a value from the
 # /   environment of the host wins over one from the configuration file.
-# /   The launcher skips these entries with a warning:
+# /   The launcher skips an entry with a warning when an entry with
+# /   precedence sets the same container variable.
+# /
+# /   The launcher refuses to start for these entries:
 # /   - a name that is not a valid variable name
 # /   - a container variable that the launcher or the image sets
-# /   - a container variable that an entry with precedence sets
-# /   - a host variable that the host does not set
+# /   - a host variable that the host does not set, unless an entry
+# /     with precedence sets the same container variable
 # /
 # /   The launcher sets no API key on its own, so `env_map` or
 # /   `env_values` lists each key that the profile needs. For example,
@@ -580,6 +583,9 @@ def main():
             profile_config, profile, "env_map"
         )
     ]
+    # The variables are checked before the image build, so a mistake in them
+    # fails without the wait for a build.
+    env_args, docker_env_values = container_env_args(env_values, env_map)
     auto_title = resolve_profile_auto_title(profile_config, profile)
     model = resolve_profile_text_setting(profile_config, profile, "model")
 
@@ -654,8 +660,8 @@ def main():
         project_root=project_root,
         profile=profile,
         project_name=project_name,
-        env_values=env_values,
-        env_map=env_map,
+        env_args=env_args,
+        docker_env_values=docker_env_values,
         auto_title=auto_title,
         docker_image_name=image_spec.name,
         container_name=container_name,
@@ -2785,10 +2791,12 @@ class RunConfig:
     project_root: str
     profile: str
     project_name: str
-    # The `(container_name, value)` pairs of the `env_values` of the profile.
-    env_values: list
-    # The `(container_name, host_name)` pairs of the `env_map` of the profile.
-    env_map: list
+    # The `docker run` arguments that set the variables of the `env_values`
+    # and `env_map` of the profile and of `AGENTS_ADDITIONAL_ENV_VARS`.
+    env_args: list
+    # The values that the environment of the `docker` command must hold for
+    # `env_args`.
+    docker_env_values: dict
     # The `auto_title` object of the profile as JSON text, or `None`.
     auto_title: str | None
     docker_image_name: str
@@ -2821,9 +2829,6 @@ def build_run_command(harness_args, run_config):
     # at `/tmp`, so the container sees a private `/tmp`. The pane states
     # mount sits outside of it at its own container path.
     home = run_config.paths.home
-    env_args, docker_env_values = container_env_args(
-        run_config.env_values, run_config.env_map
-    )
     run_command = [
         "docker",
         "run",
@@ -2840,7 +2845,7 @@ def build_run_command(harness_args, run_config):
         *git_config_args(home),
         *extra_volume_args(run_config),
         *terminal_args(run_config.harness_print_mode),
-        *env_args,
+        *run_config.env_args,
     ]
 
     # The socket gives the container control of the host, so
@@ -2857,7 +2862,7 @@ def build_run_command(harness_args, run_config):
         *harness_args,
     ]
 
-    return run_command, build_container_env(docker_env_values)
+    return run_command, build_container_env(run_config.docker_env_values)
 
 
 def container_args(run_config):
@@ -3418,21 +3423,33 @@ def container_env_args(env_values, env_map):
     # Only the container name goes on the command line, so the value stays
     # out of it. Docker reads the value from its own environment under that
     # name. A host entry that repeats an earlier one is skipped without a
-    # word.
+    # word. An entry that loses to an earlier one is skipped with a warning.
+    # An entry with an invalid name, an entry that targets a reserved
+    # variable, and an entry that wins and names a host variable that the host
+    # does not set are fatal.
     #
-    # Each entry is `(container_name, host_name, value)`. An entry of
+    # Each entry is `(container_name, host_name, value, origin)`. An entry of
     # `env_values` has no host name, and the other entries have no value yet.
+    # `origin` names the list that holds the entry.
     entries = []
     additional_env_vars = os.environ.get("AGENTS_ADDITIONAL_ENV_VARS", "")
     for additional_env_var in additional_env_vars.split(":"):
         additional_env_var = additional_env_var.strip()
         if additional_env_var:
-            entries.append((additional_env_var, additional_env_var, None))
+            entries.append(
+                (
+                    additional_env_var,
+                    additional_env_var,
+                    None,
+                    "`AGENTS_ADDITIONAL_ENV_VARS`",
+                )
+            )
     entries += [
-        (container_name, None, value) for container_name, value in env_values
+        (container_name, None, value, "the `env_values` of the profile")
+        for container_name, value in env_values
     ]
     entries += [
-        (container_name, host_name, None)
+        (container_name, host_name, None, "the `env_map` of the profile")
         for container_name, host_name in env_map
     ]
 
@@ -3441,7 +3458,7 @@ def container_env_args(env_values, env_map):
     # The source of the value of each container variable set so far.
     sources = {}
     seen_host_entries = set()
-    for container_name, host_name, value in entries:
+    for container_name, host_name, value, origin in entries:
         if host_name is None:
             source = "`env_values`"
             names = (container_name,)
@@ -3458,17 +3475,15 @@ def container_env_args(env_values, env_map):
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
         ]
         if invalid_names:
-            log(
-                f"Warning: {invalid_names[0]} is not a valid variable name, "
-                f"skipping {label}"
+            die(
+                f"{origin} holds {invalid_names[0]!r}, which is not a valid "
+                "variable name. Fix or remove the entry"
             )
-            continue
         if container_name in RESERVED_ENV_VARS:
-            log(
-                f"Warning: {container_name} is set by the launcher "
-                f"for the container, skipping {label}"
+            die(
+                f"{origin} sets {container_name}, which the launcher sets "
+                "for the container. Remove the entry"
             )
-            continue
         if container_name in sources:
             log(
                 f"Warning: {container_name} already comes from "
@@ -3477,11 +3492,16 @@ def container_env_args(env_values, env_map):
             continue
         if host_name is not None:
             if host_name not in os.environ:
-                log(
-                    f"Warning: {host_name} is not set on the host, "
-                    f"skipping {label}"
+                target = (
+                    ""
+                    if host_name == container_name
+                    else f" to {container_name}"
                 )
-                continue
+                die(
+                    f"{origin} relays the host variable {host_name}{target}, "
+                    f"but the host does not set {host_name}. Set it, or "
+                    "remove the entry"
+                )
             value = os.environ[host_name]
         log(f"Container environment variable: {label}")
         sources[container_name] = source
