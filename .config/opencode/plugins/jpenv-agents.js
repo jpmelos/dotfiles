@@ -1,11 +1,12 @@
 // Tell the agent which files `jpenv-agents.json` names.
 //
 // Each load prints a directive and a manifest header as a chat
-// message. The model reads the message and fetches the files with
-// the file tool. Root loads run with the first prompt of each
-// session and combine the `all` and `root` lists. Sibling loads run
-// when a file tool runs and expand the `all` list from the directory
-// of that file and every parent up to the project root.
+// message. The manifest shows each path relative to the project
+// root. The model reads the message and fetches the files with the
+// file tool. Root loads run with the first prompt of each session
+// and combine the `all` and `root` lists. Sibling loads run when a
+// file tool runs and expand the `all` list from the directory of
+// that file and every parent up to the project root.
 
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
@@ -16,8 +17,8 @@ const MANIFEST_TAG = "jpenv-agents manifest";
 const DIRECTIVE = "Read the listed files with the file tool when they apply to the task. Skip a file whose complete contents are already in context.";
 
 // Post one file list as a chat message.
-async function announce(ctx, sessionID, files) {
-  const text = DIRECTIVE + "\n" + manifestBlock(files);
+async function announce(ctx, sessionID, root, files) {
+  const text = DIRECTIVE + "\n" + manifestBlock(root, files);
   try {
     await ctx.session.synthetic({ sessionID, text, description: text, resume: false });
   } catch {
@@ -26,10 +27,10 @@ async function announce(ctx, sessionID, files) {
 }
 
 // Build the manifest header for one file list.
-function manifestBlock(files) {
+function manifestBlock(root, files) {
   const lines = [MANIFEST_TAG + " (" + files.length + " files):"];
   for (const file of files) {
-    lines.push("- " + file);
+    lines.push("- " + path.relative(root, file));
   }
   return lines.join("\n");
 }
@@ -239,7 +240,7 @@ export default {
       for (const file of fresh) {
         seen.add(file);
       }
-      await announce(ctx, sessionID, fresh);
+      await announce(ctx, sessionID, root, fresh);
     });
 
     // Direct the model to sibling matches when a file tool runs.
@@ -274,7 +275,7 @@ export default {
       for (const file of fresh) {
         seen.add(file);
       }
-      await announce(ctx, sessionID, fresh);
+      await announce(ctx, sessionID, root, fresh);
     });
 
     return () => {};
