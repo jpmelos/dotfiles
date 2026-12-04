@@ -1,11 +1,14 @@
 {
-  "$schema": "https://opencode.ai/v2/cli.json",
-  "highlights": false,
-  "session": {
-    "sidebar": "hide"
-  },
-  "keybinds": {
-    "input.submit": "shift+return",
-    "input.newline": "return"
-  }
+    "$schema": "https://opencode.ai/v2/cli.json",
+    "highlights": false,
+    "session": {
+        "sidebar": "hide"
+    },
+    "tabs": {
+        "mode": "off"
+    },
+    "keybinds": {
+        "input.submit": "shift+return",
+        "input.newline": "return"
+    }
 }
