@@ -65,11 +65,11 @@
 # /   A `--standalone` or `--server` that you pass wins.
 # /   A first argument that names another subcommand (`run`, `serve`,
 # /   `auth`, `mcp`, and the rest) passes through verbatim, except that
-# /   `run` still gets `--standalone` and `--model` as below. Headless
-# /   runs need an explicit `run`: the launcher puts `run --standalone`
-# /   before its arguments, plus `--model` with the `model` of the
-# /   profile, if any. A `--model`, `--standalone`, or `--server` that
-# /   you pass to `run` wins.
+# /   `run` still gets `--standalone` as below. Headless runs need an
+# /   explicit `run`: the launcher puts `run --standalone` before its
+# /   arguments. A `--standalone` or `--server` that you pass to `run`
+# /   wins. A `--model` that you pass to `run` wins over the `model` of
+# /   the profile.
 # /
 # / Projects:
 # /   A project is a directory that `list_project_dirs` reports. The
@@ -188,31 +188,35 @@
 # /   passes the object to the container as JSON text in
 # /   `AGENT_AUTO_TITLE`.
 # /
-# /   With `model`, the launcher passes it to `run` with `--model` and
-# /   writes it into the profile `opencode.json`, so the interactive
-# /   interface uses it too. Give the full reference in
-# /   `provider/model#variant` form, such as
-# /   `anthropic/claude-opus-4-6#xhigh`. Without `mcp_servers`, the
-# /   profile keeps the `mcp.servers` object of the origin file.
+# /   Every run copies the origin `opencode.json` into the profile as it
+# /   is, so all profiles share one file. The `model`, `mcp_servers`,
+# /   and `permissions` of a profile reach the container as JSON text in
+# /   `OPENCODE_CONFIG_CONTENT`. The `fast_permissions` of a profile reach
+# /   it as JSON text in `AGENT_FAST_PERMISSIONS`. Only the names of these
+# /   variables go on the command line, because an MCP server entry can
+# /   hold a token. OpenCode loads `OPENCODE_CONFIG_CONTENT` after the
+# /   origin file. It resolves a relative `{file:...}` reference in that
+# /   text from the project directory, not from the profile directory.
 # /
-# /   The `mcp_servers` object of a profile replaces the `mcp.servers`
-# /   object in the profile `opencode.json`. The `permissions` list of a
-# /   profile holds extra rules as `action:resource:effect` strings for the
-# /   `permissions` list in that profile `opencode.json`, after the rules
-# /   of the origin file. The last
-# /   matching rule wins, so a profile rule overrides an origin rule for
-# /   the same action and resource. Without `permissions`, the profile
-# /   keeps the permissions of the origin file. The `fast_permissions`
-# /   list of a profile holds toggle entries as `name:action:resource`
-# /   strings for the `jpenv.fast_permissions` list in that profile
-# /   `opencode.json`, after the entries of the origin file. Each entry
-# /   names an `action` and a `resource` for the `/fp` command. Without
-# /   `fast_permissions`, the
-# /   profile keeps the toggle list of the origin file. The profile `AGENTS.md`
-# /   loads as the global instructions file. Project configurations stay
-# /   disabled (`OPENCODE_CONFIG_PROJECT_DISABLE=1`), so the profile is
-# /   the only configuration source, like `--setting-sources=user` for
-# /   Claude Code.
+# /   The `model` of a profile wins over the `model` of the origin file,
+# /   in `run` and in the interactive interface. Give the full reference
+# /   in `provider/model#variant` form, such as
+# /   `anthropic/claude-opus-4-6#xhigh`.
+# /
+# /   The `mcp_servers` object of a profile holds the MCP servers of the
+# /   profile, in the shape of the OpenCode `mcp.servers` object. The
+# /   `permissions` list of a profile holds extra rules as
+# /   `action:resource:effect` strings, after the rules of the origin
+# /   file. The last matching rule wins, so a profile rule overrides an
+# /   origin rule for the same action and resource. The `fast_permissions`
+# /   list of a profile holds the toggle entries of the `/fp` command as
+# /   `name:action:resource` strings. Each entry names an `action` and a
+# /   `resource`.
+# /
+# /   The profile `AGENTS.md` loads as the global instructions file.
+# /   Project configurations stay disabled
+# /   (`OPENCODE_CONFIG_PROJECT_DISABLE=1`), so the profile is the only
+# /   configuration source, like `--setting-sources=user` for Claude Code.
 # /
 # / Environment:
 # /   The launcher reads these variables of the host:
@@ -410,6 +414,7 @@ RESERVED_ENV_VARS = frozenset(
         "AGENT_AUTO_TITLE",
         "AGENT_BROWSER_EXECUTABLE_PATH",
         "AGENT_CONTAINER_NAME",
+        "AGENT_FAST_PERMISSIONS",
         "AGENT_PROFILE",
         "AGENT_SHARED_DIR",
         "AI_DEFAULT_NEXT",
@@ -442,7 +447,7 @@ RESERVED_ENV_VARS = frozenset(
 )
 # Subcommands of the harness that take over its command line. A first harness
 # argument that names one passes through verbatim, except for `run`, which
-# still gets the profile settings. Anything else is TUI arguments, such as
+# still gets `--standalone`. Anything else is TUI arguments, such as
 # `-s`, `--session`, `-c`, `--continue`, `--prompt`, or a directory.
 # Headless runs need an explicit `run` first.
 OPENCODE_SUBCOMMANDS = frozenset(
@@ -588,6 +593,8 @@ def main():
     env_args, docker_env_values = container_env_args(env_values, env_map)
     auto_title = resolve_profile_auto_title(profile_config, profile)
     model = resolve_profile_text_setting(profile_config, profile, "model")
+    config_content = build_config_content(profile_config, profile, model)
+    fast_permissions = build_fast_permissions(profile_config, profile)
 
     # The pane state directory stays shared with the host. The
     # per-run `/tmp` directory holds the caches and the shared
@@ -645,14 +652,12 @@ def main():
             origin_dir=paths.origin_dir,
             profile_dir=profile_paths.profile_dir,
             state_dir=profile_paths.state_dir,
-            profile_config=profile_config,
             profile=profile,
-            model=model,
             dependency_dirs=dependency_dirs,
         )
     )
 
-    harness_args = build_harness_args(options.harness_args, model)
+    harness_args = build_harness_args(options.harness_args)
 
     run_config = RunConfig(
         paths=paths,
@@ -663,6 +668,8 @@ def main():
         env_args=env_args,
         docker_env_values=docker_env_values,
         auto_title=auto_title,
+        config_content=config_content,
+        fast_permissions=fast_permissions,
         docker_image_name=image_spec.name,
         container_name=container_name,
         tui_channel=generate_tui_channel(),
@@ -1341,6 +1348,149 @@ def resolve_profile_text_setting(profile_config, profile, key):
     return value
 
 
+def build_config_content(profile_config, profile, model):
+    # Returns the OpenCode configuration of the profile as JSON text for
+    # `OPENCODE_CONFIG_CONTENT`, or `None` when the profile sets none of
+    # `model`, `mcp_servers`, and `permissions`. `model` is the text value of
+    # the `model` of the profile, or `None`.
+    content = {}
+    if model is not None:
+        content["model"] = model
+    mcp_servers = resolve_mcp_servers(profile_config, profile)
+    if mcp_servers is not None:
+        content["mcp"] = {"servers": mcp_servers}
+    permissions = resolve_profile_permissions(profile_config, profile)
+    if permissions:
+        content["permissions"] = permissions
+    if not content:
+        return None
+    return json.dumps(content)
+
+
+def build_fast_permissions(profile_config, profile):
+    # Returns the fast permission entries of the profile as JSON text for
+    # `AGENT_FAST_PERMISSIONS`, or `None` when the profile adds none.
+    entries = resolve_profile_fast_permissions(profile_config, profile)
+    if not entries:
+        return None
+    return json.dumps(entries)
+
+
+def resolve_mcp_servers(profile_config, profile):
+    # Returns the `mcp_servers` of the profile in the OpenCode `mcp.servers`
+    # shape, or `None` when the profile sets none.
+    mcp_servers = profile_config.get("mcp_servers")
+    if mcp_servers is None:
+        return None
+    if not isinstance(mcp_servers, dict):
+        log(
+            f"Warning: the `mcp_servers` of profile "
+            f"'{profile}' is not an object, "
+            "MCP servers not set"
+        )
+        return None
+    return mcp_servers
+
+
+def resolve_profile_permissions(profile_config, profile):
+    # Returns the extra permission rules of the profile, in the order given,
+    # without duplicates. A profile without `permissions` adds none. Entries
+    # hold `action:resource:effect` text, such as
+    # `github_get_commit:*:allow`. Other entries are skipped with a warning.
+    permissions = profile_config.get("permissions")
+    if permissions is None:
+        return []
+    if not isinstance(permissions, list):
+        log(
+            f"Warning: the `permissions` of profile "
+            f"'{profile}' is not a list, "
+            "extra permissions not set"
+        )
+        return []
+    extra_permissions = []
+    for entry in permissions:
+        rule = parse_permission_entry(entry)
+        if rule is None:
+            log(
+                f"Warning: the `permissions` of profile "
+                f"'{profile}' holds an entry "
+                "that is not `action:resource:effect` text with a non-empty "
+                "`action`, any `resource`, and an `effect` of `allow`, "
+                "`deny`, or `ask`, skipping it"
+            )
+            continue
+        if rule not in extra_permissions:
+            extra_permissions.append(rule)
+    return extra_permissions
+
+
+def parse_permission_entry(entry):
+    # Returns the permission rule object for `action:resource:effect` text
+    # `entry`, or `None` when `entry` has another form.
+    if not isinstance(entry, str):
+        return None
+    parts = entry.split(":")
+    if len(parts) != 3:
+        return None
+    action, resource, effect = parts
+    if not action:
+        return None
+    if effect not in ("allow", "deny", "ask"):
+        return None
+    return {"action": action, "resource": resource, "effect": effect}
+
+
+def resolve_profile_fast_permissions(profile_config, profile):
+    # Returns the fast permission entries of the profile, in the order given,
+    # without duplicates. A profile without `fast_permissions` adds none.
+    # Entries hold `name:action:resource` text, such as
+    # `GitHub search:github_search_repositories:*`. Other entries are skipped
+    # with a warning.
+    fast_permissions = profile_config.get("fast_permissions")
+    if fast_permissions is None:
+        return []
+    if not isinstance(fast_permissions, list):
+        log(
+            f"Warning: the `fast_permissions` of profile "
+            f"'{profile}' is not a list, "
+            "fast permissions not set"
+        )
+        return []
+    extra_fast_permissions = []
+    for entry in fast_permissions:
+        parsed = parse_fast_permission_entry(entry)
+        if parsed is None:
+            log(
+                f"Warning: the `fast_permissions` of profile "
+                f"'{profile}' holds an entry "
+                "that is not `name:action:resource` text with a non-empty "
+                "`name`, a non-empty text `action`, and a non-empty text "
+                "`resource`, skipping it"
+            )
+            continue
+        if parsed not in extra_fast_permissions:
+            extra_fast_permissions.append(parsed)
+    return extra_fast_permissions
+
+
+def parse_fast_permission_entry(entry):
+    # Returns the fast permission entry object for `name:action:resource`
+    # text `entry`, or `None` when `entry` has another form.
+    if not isinstance(entry, str):
+        return None
+    parts = entry.split(":")
+    if len(parts) != 3:
+        return None
+    name, action, resource = parts
+    if not name:
+        return None
+    if not action:
+        return None
+    if not resource:
+        return None
+    return {"name": name, "action": action, "resource": resource}
+
+
 # -----------------------------------------------------------------------------
 # Temporary directories.
 # -----------------------------------------------------------------------------
@@ -1936,13 +2086,7 @@ class ProfilePrep:
     # The directory where the launcher keeps the manifest and the lock of the
     # profile. No mount exposes it.
     state_dir: str
-    # The object of the profile in `~/config.json`. Empty when the profile has
-    # no entry, or when there is no such file.
-    profile_config: dict
     profile: str
-    # The `model` of the profile, or `None` when the profile sets none. It
-    # goes into the profile `opencode.json` and onto the `run` command line.
-    model: str | None
     # The visible projects besides the one under work, for the dependencies
     # list in the profile `AGENTS.md`.
     dependency_dirs: list
@@ -2017,15 +2161,13 @@ def prepare_profile_dir(profile_prep):
         # The profile directory also holds history and credentials, so only
         # the directories that the origin has are mirrored. The top level is
         # not. `AGENTS.md` is a derived file, so the copy skips it. See
-        # `apply_dependencies_list`. `opencode.json` is generated from the
-        # origin file with the profile settings applied, so the copy skips it
-        # too. See `sync_opencode_json`.
+        # `apply_dependencies_list`.
         try:
             copied_names = copy_tree_contents(
                 profile_prep.origin_dir,
                 profile_dir,
                 mirror=False,
-                skip=("AGENTS.md", "opencode.json"),
+                skip=("AGENTS.md",),
             )
         except OSError as error:
             die(f"cannot copy {profile_prep.origin_dir}: {error}")
@@ -2044,13 +2186,6 @@ def prepare_profile_dir(profile_prep):
             ],
         ):
             installed_names.add("AGENTS.md")
-
-        if sync_opencode_json(
-            f"{profile_prep.origin_dir}/opencode.json",
-            f"{profile_dir}/opencode.json",
-            profile_prep,
-        ):
-            installed_names.add("opencode.json")
 
         remove_entries_gone_from_origin(
             profile_dir, f"{state_dir}/{MANIFEST_NAME}", installed_names
@@ -2490,235 +2625,12 @@ def expand_dependencies_marker(agents_md, marker, dependency_names):
     return "".join(f"{line}\n" for line in lines)
 
 
-def sync_opencode_json(origin_path, profile_path, profile_prep):
-    # Writes the profile `opencode.json` as the origin file with the settings
-    # of the profile applied. Returns whether the origin file exists.
-    #
-    # The `model` of the profile becomes the `model` of the file. The
-    # `mcp_servers` object of the profile replaces the `mcp.servers`
-    # object of the file. The `permissions` list
-    # of the profile adds rules to the `permissions` list of the file, after
-    # the rules of the origin file. The `fast_permissions` list of the
-    # profile adds entries to the `jpenv.fast_permissions` list of the file,
-    # after the entries of the origin file.
-    # The profile `AGENTS.md` sits next to the file, so OpenCode loads it as
-    # the global instructions file. A missing origin file leaves a profile
-    # copy from an earlier launch in place; `remove_entries_gone_from_origin`
-    # removes it. Like `sync_derived_file`, the result is written at most
-    # once, and only when it differs.
-    try:
-        with open(origin_path, "rb") as handle:
-            origin_config = json.load(handle)
-    except FileNotFoundError:
-        return False
-    except (OSError, ValueError) as error:
-        log(f"Warning: cannot read {origin_path}: {error}")
-        return True
-    if not isinstance(origin_config, dict):
-        log(f"Warning: {origin_path} is not a JSON object, not installed")
-        return True
-
-    profile_config = profile_prep.profile_config
-    if profile_prep.model is not None:
-        origin_config["model"] = profile_prep.model
-    mcp_servers = resolve_mcp_servers(profile_config, profile_prep.profile)
-    if mcp_servers is not None:
-        mcp = origin_config.get("mcp")
-        if not isinstance(mcp, dict):
-            mcp = {}
-            origin_config["mcp"] = mcp
-        mcp["servers"] = mcp_servers
-    extra_permissions = resolve_profile_permissions(
-        profile_config, profile_prep.profile
-    )
-    if extra_permissions:
-        permissions = origin_config.get("permissions")
-        if not isinstance(permissions, list):
-            log(
-                f"Warning: {origin_path} has no `permissions` list, "
-                "extra permissions not set"
-            )
-        else:
-            for rule in extra_permissions:
-                if rule not in permissions:
-                    permissions.append(rule)
-    extra_fast_permissions = resolve_profile_fast_permissions(
-        profile_config, profile_prep.profile
-    )
-    if extra_fast_permissions:
-        section = origin_config.get("jpenv")
-        if not isinstance(section, dict):
-            section = {}
-            origin_config["jpenv"] = section
-        existing_fast_permissions = section.get("fast_permissions")
-        if existing_fast_permissions is None:
-            existing_fast_permissions = []
-            section["fast_permissions"] = existing_fast_permissions
-        if not isinstance(existing_fast_permissions, list):
-            log(
-                f"Warning: {origin_path} has no `fast_permissions` list, "
-                "fast permissions not set"
-            )
-        else:
-            for entry in extra_fast_permissions:
-                if entry not in existing_fast_permissions:
-                    existing_fast_permissions.append(entry)
-
-    content = json.dumps(origin_config, indent=2, ensure_ascii=False) + "\n"
-
-    # The profile path can be a planted directory or link, see the section
-    # note above. A directory makes the write below fail, and a link makes the
-    # comparison below read a file elsewhere on the host. Only a regular file
-    # stays.
-    if os.path.lexists(profile_path) and (
-        os.path.islink(profile_path) or not os.path.isfile(profile_path)
-    ):
-        try:
-            remove_path(profile_path)
-        except OSError as error:
-            log(f"Warning: cannot remove {profile_path}: {error}")
-            return True
-        log(f"Removed {profile_path}, it was not a regular file")
-
-    try:
-        current_content = read_text(profile_path, follow_links=False)
-    except (OSError, ValueError):
-        current_content = _MISSING
-
-    if current_content == content:
-        return True
-    try:
-        write_text_atomically(profile_path, content)
-    except (OSError, ValueError) as error:
-        log(f"Warning: cannot write {profile_path}: {error}")
-        return True
-    if current_content is not _MISSING:
-        log(f"Reset {profile_path}, it differed from the origin")
-    return True
-
-
-def resolve_mcp_servers(profile_config, profile):
-    # Returns the `mcp_servers` of the profile in the OpenCode `mcp.servers`
-    # shape, or `None` when the profile sets none. A profile without one keeps
-    # the `mcp.servers` object of the origin file.
-    mcp_servers = profile_config.get("mcp_servers")
-    if mcp_servers is None:
-        return None
-    if not isinstance(mcp_servers, dict):
-        log(
-            f"Warning: the `mcp_servers` of profile "
-            f"'{profile}' is not an object, "
-            "MCP servers not set"
-        )
-        return None
-    return mcp_servers
-
-
-def resolve_profile_permissions(profile_config, profile):
-    # Returns the extra permission rules of the profile, in the order given,
-    # without duplicates. A profile without `permissions` adds none. Entries
-    # hold `action:resource:effect` text, such as
-    # `github_get_commit:*:allow`. Other entries are skipped with a warning.
-    permissions = profile_config.get("permissions")
-    if permissions is None:
-        return []
-    if not isinstance(permissions, list):
-        log(
-            f"Warning: the `permissions` of profile "
-            f"'{profile}' is not a list, "
-            "extra permissions not set"
-        )
-        return []
-    extra_permissions = []
-    for entry in permissions:
-        rule = parse_permission_entry(entry)
-        if rule is None:
-            log(
-                f"Warning: the `permissions` of profile "
-                f"'{profile}' holds an entry "
-                "that is not `action:resource:effect` text with a non-empty "
-                "`action`, any `resource`, and an `effect` of `allow`, "
-                "`deny`, or `ask`, skipping it"
-            )
-            continue
-        if rule not in extra_permissions:
-            extra_permissions.append(rule)
-    return extra_permissions
-
-
-def parse_permission_entry(entry):
-    # Returns the permission rule object for `action:resource:effect` text
-    # `entry`, or `None` when `entry` has another form.
-    if not isinstance(entry, str):
-        return None
-    parts = entry.split(":")
-    if len(parts) != 3:
-        return None
-    action, resource, effect = parts
-    if not action:
-        return None
-    if effect not in ("allow", "deny", "ask"):
-        return None
-    return {"action": action, "resource": resource, "effect": effect}
-
-
-def resolve_profile_fast_permissions(profile_config, profile):
-    # Returns the fast permission entries of the profile, in the order given,
-    # without duplicates. A profile without `fast_permissions` adds none.
-    # Entries hold `name:action:resource` text, such as
-    # `GitHub search:github_search_repositories:*`. Other entries are skipped
-    # with a warning.
-    fast_permissions = profile_config.get("fast_permissions")
-    if fast_permissions is None:
-        return []
-    if not isinstance(fast_permissions, list):
-        log(
-            f"Warning: the `fast_permissions` of profile "
-            f"'{profile}' is not a list, "
-            "fast permissions not set"
-        )
-        return []
-    extra_fast_permissions = []
-    for entry in fast_permissions:
-        parsed = parse_fast_permission_entry(entry)
-        if parsed is None:
-            log(
-                f"Warning: the `fast_permissions` of profile "
-                f"'{profile}' holds an entry "
-                "that is not `name:action:resource` text with a non-empty "
-                "`name`, a non-empty text `action`, and a non-empty text "
-                "`resource`, skipping it"
-            )
-            continue
-        if parsed not in extra_fast_permissions:
-            extra_fast_permissions.append(parsed)
-    return extra_fast_permissions
-
-
-def parse_fast_permission_entry(entry):
-    # Returns the fast permission entry object for `name:action:resource`
-    # text `entry`, or `None` when `entry` has another form.
-    if not isinstance(entry, str):
-        return None
-    parts = entry.split(":")
-    if len(parts) != 3:
-        return None
-    name, action, resource = parts
-    if not name:
-        return None
-    if not action:
-        return None
-    if not resource:
-        return None
-    return {"name": name, "action": action, "resource": resource}
-
-
 # -----------------------------------------------------------------------------
 # Container command.
 # -----------------------------------------------------------------------------
 
 
-def build_harness_args(user_harness_args, model):
+def build_harness_args(user_harness_args):
     # Without a subcommand, the launcher runs the interactive TUI with a
     # private in-process server, so that any number of containers can run at
     # once. A managed background service registers one file per profile below
@@ -2728,8 +2640,8 @@ def build_harness_args(user_harness_args, model):
     # or a directory pass through to it.
     #
     # An explicit subcommand takes over the harness CLI and passes through
-    # verbatim, except that `run` gets the profile settings below. Headless
-    # runs need an explicit `run`.
+    # verbatim, except that `run` gets `--standalone` below. Headless runs
+    # need an explicit `run`.
     if not user_harness_args:
         return ["--standalone"]
     if (
@@ -2754,14 +2666,6 @@ def build_harness_args(user_harness_args, model):
         rest, ("--server",)
     ):
         harness_args.append("--standalone")
-
-    # The `model` of the profile, if any. A `--model` in the harness
-    # arguments comes later on the command line and wins. That is on purpose:
-    # an explicit value from the user is respected. The option here uses the
-    # `--option=value` form, so that a following positional prompt is never
-    # swallowed as an option value.
-    if model is not None and not has_cli_option(rest, ("--model", "-m")):
-        harness_args.append(f"--model={model}")
 
     # The arguments of the user come last. A `--` among them ends the options
     # for the harness, so nothing of ours can follow it.
@@ -2799,6 +2703,10 @@ class RunConfig:
     docker_env_values: dict
     # The `auto_title` object of the profile as JSON text, or `None`.
     auto_title: str | None
+    # The OpenCode configuration of the profile as JSON text, or `None`.
+    config_content: str | None
+    # The fast permission entries of the profile as JSON text, or `None`.
+    fast_permissions: str | None
     docker_image_name: str
     container_name: str
     tui_channel: str
@@ -2829,6 +2737,7 @@ def build_run_command(harness_args, run_config):
     # at `/tmp`, so the container sees a private `/tmp`. The pane states
     # mount sits outside of it at its own container path.
     home = run_config.paths.home
+    settings_args, settings_values = profile_settings_args(run_config)
     run_command = [
         "docker",
         "run",
@@ -2838,6 +2747,7 @@ def build_run_command(harness_args, run_config):
         *profile_mount_args(run_config),
         *agent_env_args(run_config),
         *auto_title_args(run_config.auto_title),
+        *settings_args,
         *tui_fresh_args(run_config),
         *agent_binary_args(run_config.paths),
         *ripgrep_config_args(run_config.paths),
@@ -2862,7 +2772,9 @@ def build_run_command(harness_args, run_config):
         *harness_args,
     ]
 
-    return run_command, build_container_env(run_config.docker_env_values)
+    return run_command, build_container_env(
+        {**run_config.docker_env_values, **settings_values}
+    )
 
 
 def container_args(run_config):
@@ -3063,6 +2975,24 @@ def auto_title_args(auto_title):
     if auto_title is None:
         return []
     return ["--env", f"AGENT_AUTO_TITLE={auto_title}"]
+
+
+def profile_settings_args(run_config):
+    # Returns the `docker run` arguments that set `OPENCODE_CONFIG_CONTENT`
+    # and `AGENT_FAST_PERMISSIONS`, and the values that the environment of the
+    # `docker` command must hold for them. Only the names go on the command
+    # line, because an MCP server entry can hold a token. Docker reads each
+    # value from its own environment under that name. A setting that the
+    # profile does not have passes no variable.
+    values = {}
+    if run_config.config_content is not None:
+        values["OPENCODE_CONFIG_CONTENT"] = run_config.config_content
+    if run_config.fast_permissions is not None:
+        values["AGENT_FAST_PERMISSIONS"] = run_config.fast_permissions
+    args = []
+    for name in values:
+        args += ["--env", name]
+    return args, values
 
 
 def tui_fresh_args(run_config):

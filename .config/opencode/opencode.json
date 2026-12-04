@@ -367,7 +367,5 @@
       "resource": "*",
       "effect": "allow"
     }
-  ],
-  "mcp": {},
-  "references": {}
+  ]
 }

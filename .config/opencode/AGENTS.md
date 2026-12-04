@@ -215,8 +215,8 @@
   - To edit: first `safe_mv .bashrc .bashrc.temp`, edit `.bashrc.temp`, then
     `safe_mv .bashrc.temp .bashrc`.
 - When a tool call or command is denied due to permissions, read
-  `~/.config/opencode/opencode.json` to discover the alternatives allowed, if
-  any.
+  `~/.config/opencode/opencode.json` and the `OPENCODE_CONFIG_CONTENT`
+  environment variable to discover the alternatives allowed, if any.
 
 # Browser
 

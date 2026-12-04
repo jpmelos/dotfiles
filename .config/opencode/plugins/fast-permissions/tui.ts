@@ -1,7 +1,4 @@
 import { Plugin } from "@opencode/plugin/tui"
-import { readFile } from "node:fs/promises"
-import { homedir } from "node:os"
-import path from "node:path"
 
 type FastPermission = {
   name: string
@@ -15,7 +12,7 @@ type SessionRule = {
   effect: "allow" | "deny" | "ask"
 }
 
-// One entry of the toggle list from the profile config file.
+// One entry of the toggle list.
 function isFastPermission(value: unknown): value is FastPermission {
   if (typeof value !== "object" || value === null) return false
   const entry = value as Record<string, unknown>
@@ -29,17 +26,14 @@ function isFastPermission(value: unknown): value is FastPermission {
   )
 }
 
-// The toggle list lives under `jpenv.fast_permissions` in the profile file.
-async function loadFastPermissions(): Promise<FastPermission[]> {
-  const configPath = path.join(homedir(), ".config", "opencode", "opencode.json")
-  const raw = await readFile(configPath, "utf8")
+// The toggle list is the JSON list in `AGENT_FAST_PERMISSIONS`. Without the
+// variable, the list is empty. Invalid JSON throws.
+function loadFastPermissions(): FastPermission[] {
+  const raw = process.env.AGENT_FAST_PERMISSIONS
+  if (raw === undefined || raw === "") return []
   const parsed: unknown = JSON.parse(raw)
-  if (typeof parsed !== "object" || parsed === null) return []
-  const section: unknown = (parsed as { jpenv?: unknown }).jpenv
-  if (typeof section !== "object" || section === null) return []
-  const list: unknown = (section as { fast_permissions?: unknown }).fast_permissions
-  if (Array.isArray(list) === false) return []
-  return (list as unknown[]).filter(isFastPermission)
+  if (Array.isArray(parsed) === false) return []
+  return (parsed as unknown[]).filter(isFastPermission)
 }
 
 // Identity is the exact `action` plus the exact `resource`.

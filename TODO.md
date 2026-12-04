@@ -9,3 +9,6 @@
 - Why do we need `OPENCODE_TUI_CHANNEL` at all? Why do tabs appear across runs?
   Is there another way? If this is because of some server running in the
   background for example, can we stop that from spawning entirely?
+- Make sure no secrets are passed to the container via environment variables.
+  This may require an external process injecting secrets into requests, things
+  like that.
