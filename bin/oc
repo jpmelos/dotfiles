@@ -364,8 +364,6 @@ import time
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, ROUND_DOWN, Decimal
 
-_MISSING = object()
-
 # Options of this script that take a value, mapped to the `Options` field that
 # holds it. The help scan uses the keys to tell a value from a flag.
 VALUE_OPTIONS = {
@@ -503,8 +501,7 @@ CONTENT_CHUNK_SIZE = 64 * 1024
 # collide.
 LAUNCHER_STATE_DIR_NAME = ".oc-launcher"
 # Name of the file in the state directory of a profile that lists the
-# top-level entries that the last launch installed from the origin, one per
-# line. The copied entries and the derived files both count.
+# top-level entries that the last launch copied from the origin, one per line.
 MANIFEST_NAME = "manifest"
 # Name of the file in the state directory of a profile that the launches of
 # the profile lock, so that they prepare the profile directory one at a time.
@@ -638,21 +635,12 @@ def main():
     )
     ensure_image(options, image_spec)
 
-    # The project under work is not one of its own dependencies. The
-    # dependencies go into the dependencies list in the profile `AGENTS.md`.
-    # They stay mounted through the `~/devel` mount either way.
-    dependency_dirs = [
-        project_dir
-        for project_dir in project_dirs
-        if project_dir.path != project_root
-    ]
     prepare_profile_dir(
         ProfilePrep(
             origin_dir=paths.origin_dir,
             profile_dir=profile_paths.profile_dir,
             state_dir=profile_paths.state_dir,
             profile=profile,
-            dependency_dirs=dependency_dirs,
         )
     )
 
@@ -870,8 +858,6 @@ def list_project_dirs(dotfiles_dir):
 
 @dataclass
 class ProjectDir:
-    # The path relative to `~/devel`, as `list_project_dirs` reports it.
-    relative_path: str
     # The unresolved path. The `~/devel` mount exposes this path inside the
     # container, so it is the one that every container-side path uses.
     path: str
@@ -907,7 +893,6 @@ def resolve_project_dirs(relative_project_dirs, devel_dir):
             continue
         project_dirs.append(
             ProjectDir(
-                relative_path=relative_project_dir,
                 path=path,
                 resolved_path=os.path.realpath(path),
             )
@@ -2085,9 +2070,6 @@ class ProfilePrep:
     # profile. No mount exposes it.
     state_dir: str
     profile: str
-    # The visible projects besides the one under work, for the dependencies
-    # list in the profile `AGENTS.md`.
-    dependency_dirs: list
 
 
 def prepare_profile_dir(profile_prep):
@@ -2158,35 +2140,16 @@ def prepare_profile_dir(profile_prep):
 
         # The profile directory also holds history and credentials, so only
         # the directories that the origin has are mirrored. The top level is
-        # not. `AGENTS.md` is a derived file, so the copy skips it. See
-        # `apply_dependencies_list`.
+        # not.
         try:
             copied_names = copy_tree_contents(
-                profile_prep.origin_dir,
-                profile_dir,
-                mirror=False,
-                skip=("AGENTS.md",),
+                profile_prep.origin_dir, profile_dir, mirror=False
             )
         except OSError as error:
             die(f"cannot copy {profile_prep.origin_dir}: {error}")
 
-        # A derived file counts as installed when the origin holds it, so the
-        # manifest treats it like a copied entry, and one rule removes every
-        # top-level entry that the origin dropped.
-        installed_names = set(copied_names)
-
-        if apply_dependencies_list(
-            f"{profile_prep.origin_dir}/AGENTS.md",
-            f"{profile_dir}/AGENTS.md",
-            [
-                project_dir.relative_path
-                for project_dir in profile_prep.dependency_dirs
-            ],
-        ):
-            installed_names.add("AGENTS.md")
-
         remove_entries_gone_from_origin(
-            profile_dir, f"{state_dir}/{MANIFEST_NAME}", installed_names
+            profile_dir, f"{state_dir}/{MANIFEST_NAME}", copied_names
         )
 
 
@@ -2205,12 +2168,11 @@ def remove_stale_temp_files(directory):
         remove_path(stale_path)
 
 
-def copy_tree_contents(source, destination, *, mirror, skip=()):
+def copy_tree_contents(source, destination, *, mirror):
     # With `mirror`, the destination ends up with the same entries as the
     # source, and entries that the source does not have are removed. Without
-    # it, the destination keeps its other entries. Top-level entries named in
-    # `skip` are not copied, and the destination keeps its own version.
-    # Returns the names of the top-level entries that were copied.
+    # it, the destination keeps its other entries. Returns the names of the
+    # top-level entries that were copied.
     #
     # The destination can be a planted link, see the section note above and
     # `open_directory`. The mode covers only a directory that the `mkdir`
@@ -2222,25 +2184,21 @@ def copy_tree_contents(source, destination, *, mirror, skip=()):
     destination_fd = open_directory(destination, destination)
     try:
         return copy_tree_into(
-            source, destination_fd, destination, mirror=mirror, skip=skip
+            source, destination_fd, destination, mirror=mirror
         )
     finally:
         os.close(destination_fd)
 
 
-def copy_tree_into(
-    source, destination_fd, destination_path, *, mirror, skip=()
-):
+def copy_tree_into(source, destination_fd, destination_path, *, mirror):
     # Copies the entries of the directory `source` into the directory that
     # `destination_fd` names. `destination_path` is that directory for
-    # messages only. See `copy_tree_contents` for `mirror` and `skip`, and the
-    # section note above for the descriptor.
+    # messages only. See `copy_tree_contents` for `mirror`, and the section
+    # note above for the descriptor.
     source_names = set()
     with os.scandir(source) as entries:
         for entry in entries:
             source_names.add(entry.name)
-            if entry.name in skip:
-                continue
             target_path = os.path.join(destination_path, entry.name)
             target_stat = lstat_entry(entry.name, destination_fd)
             if entry.is_symlink():
@@ -2290,7 +2248,7 @@ def copy_tree_into(
         for stale_name in stale_names:
             remove_entry(stale_name, destination_fd)
 
-    return source_names - set(skip)
+    return source_names
 
 
 def rebase_link_target(link_target, source_dir, destination_dir):
@@ -2509,65 +2467,6 @@ def copystat_if_changed(source, descriptor):
     os.utime(descriptor, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
 
 
-def sync_derived_file(origin_path, profile_path, read, write, transform):
-    # Writes the profile file as the origin file with `transform` applied to
-    # the content that `read` returns. `read` takes a `follow_links` keyword,
-    # which is off for the profile file. `write` receives the origin path as
-    # the source of the file mode. Returns whether the origin file exists.
-    try:
-        content = read(origin_path)
-    except FileNotFoundError:
-        # The profile copy of an earlier launch, if any, is not this
-        # function's to remove. See `remove_entries_gone_from_origin`.
-        return False
-    except (OSError, ValueError) as error:
-        log(f"Warning: cannot read {origin_path}: {error}")
-        return True
-
-    content = transform(content)
-
-    # The profile path can be a planted directory or link, see the section
-    # note above. A directory makes the write below fail, and a link makes the
-    # comparison below read a file elsewhere on the host. Only a regular file
-    # stays.
-    if os.path.lexists(profile_path) and (
-        os.path.islink(profile_path) or not os.path.isfile(profile_path)
-    ):
-        try:
-            remove_path(profile_path)
-        except OSError as error:
-            log(f"Warning: cannot remove {profile_path}: {error}")
-            return True
-        log(f"Removed {profile_path}, it was not a regular file")
-
-    # The result is written at most once, and only when it differs from the
-    # current content. A running session of the same profile reads the profile
-    # file, so it must not see the origin content and then the final content
-    # on every launch.
-    #
-    # A link can appear at the profile path after the check above, see the
-    # section note. The read refuses one, so a link counts as content that
-    # differs, and the write below replaces the link itself.
-    try:
-        current_content = read(profile_path, follow_links=False)
-    except (OSError, ValueError):
-        current_content = _MISSING
-
-    if current_content == content:
-        return True
-    try:
-        write(profile_path, content, origin_path)
-    except (OSError, ValueError) as error:
-        log(f"Warning: cannot write {profile_path}: {error}")
-        return True
-    # A difference comes from an edit to the origin, or from an edit that
-    # OpenCode or the user made to the profile file. The second kind is
-    # lost here, so the reset is worth a line.
-    if current_content is not _MISSING:
-        log(f"Reset {profile_path}, it differed from the origin")
-    return True
-
-
 def remove_stale_profile_entry(path):
     # Removes the profile copy of an origin entry that no longer exists. The
     # top level of the profile directory is not mirrored, so the entries there
@@ -2582,45 +2481,6 @@ def remove_stale_profile_entry(path):
         return False
     log(f"Removed {path}, the origin does not have it")
     return True
-
-
-def apply_dependencies_list(
-    origin_agents_md, profile_agents_md, dependency_names
-):
-    # The profile `AGENTS.md` is the origin file with the dependencies marker
-    # replaced by the list of dependency names. Without dependencies, the list
-    # holds one `none` entry, so the marker never reaches the agent. Returns
-    # whether the origin file exists.
-    marker = "<!-- DEPENDENCIES_LIST -->"
-
-    def expand(agents_md):
-        if marker not in agents_md:
-            return agents_md
-        return expand_dependencies_marker(
-            agents_md, marker, dependency_names or ["none"]
-        )
-
-    return sync_derived_file(
-        origin_agents_md,
-        profile_agents_md,
-        read_text,
-        write_text_atomically,
-        expand,
-    )
-
-
-def expand_dependencies_marker(agents_md, marker, dependency_names):
-    # Only a line that holds the marker alone, with nothing but spaces around
-    # it, is replaced. The list takes the indentation of that line. A marker
-    # with other text on its line is left as it is.
-    lines = []
-    for line in agents_md.splitlines():
-        if line.strip(" ") == marker:
-            indent = line[: len(line) - len(line.lstrip(" "))]
-            lines += [f"{indent}- {name}" for name in dependency_names]
-        else:
-            lines.append(line)
-    return "".join(f"{line}\n" for line in lines)
 
 
 # -----------------------------------------------------------------------------
@@ -3988,14 +3848,9 @@ def open_regular_file(path, *, dir_fd=None):
         raise
 
 
-def read_text(path, *, follow_links=True):
-    # Without `follow_links`, a link at `path` fails the read. See
-    # `open_regular_file`.
-    if follow_links:
-        with open(path, encoding="utf-8") as handle:
-            return handle.read()
-    with open_regular_file(path) as handle:
-        return handle.read().decode("utf-8")
+def read_text(path):
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
 
 
 def write_text_atomically(path, content, mode_source=None):

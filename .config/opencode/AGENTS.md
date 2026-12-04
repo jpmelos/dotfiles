@@ -235,12 +235,12 @@ entry, or login.
 - You are running inside a Docker container.
 - Services on `localhost`, `127.0.0.1`, or other loopback interfaces are
   actually running on the host machine. Access them via `host.docker.internal`.
-- Source code for dependencies may be available under `~/devel`. Projects are
-  either directly inside `~/devel` or organized in subdirectories named after
-  the owning organization. Use these to inspect dependency interfaces, types,
-  or behavior. Always verify the checked-out version is compatible with what
-  the current project uses before relying on it.
-  <!-- DEPENDENCIES_LIST -->
+- Source code for projects mentioned to you or dependencies of the current
+  project may be available under `~/devel`. Projects are either directly inside
+  `~/devel` or organized in subdirectories named after the owning organization.
+  Use these to inspect dependency interfaces, types, or behavior. Always verify
+  the checked-out version is compatible with what the current project uses
+  before relying on it.
 
 # Writing style
 
