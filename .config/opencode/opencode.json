@@ -367,5 +367,8 @@
       "resource": "*",
       "effect": "allow"
     }
-  ]
+  ],
+  "websearch": {
+    "provider": "exa"
+  }
 }
