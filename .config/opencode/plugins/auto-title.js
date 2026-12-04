@@ -1,44 +1,47 @@
 // Name the session from the full transcript after each response.
-// The title model and the length cap come from `jpenv.auto_title` in the
-// profile config. A failure leaves the current title alone.
-// Subagent child sessions stay silent.
-import { readFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import path from "node:path";
-
-const FALLBACK_MODEL = "opencode-go/claude-haiku-5-5";
+// The title settings come from the `AGENT_AUTO_TITLE` environment variable,
+// a JSON object with `model` and `max_length`. Without `model`, the plugin
+// does nothing. A missing or invalid `max_length` takes its default. Each
+// failed title leaves the current title alone and posts a notice in the
+// chat. Subagent child sessions stay silent.
 const FALLBACK_MAX_LENGTH = 60;
 
 // This caps one user turn in the title prompt.
 const MAX_USER_CHARS = 500;
 // This caps one assistant turn in the title prompt.
 const MAX_ASSISTANT_CHARS = 200;
+// This caps the reason in a failure notice.
+const MAX_REASON_CHARS = 300;
+// Each failure notice starts with this text, so the title history skips it.
+const NOTICE_PREFIX = "Auto-title: ";
 
-// This is the path of the profile config inside the container.
-function configPath() {
-  return path.join(homedir(), ".config", "opencode", "opencode.json");
-}
-
-// This returns the title settings with safe defaults.
-async function loadAutoTitle() {
-  const fallback = { enabled: true, model: FALLBACK_MODEL, maxLength: FALLBACK_MAX_LENGTH };
-  let parsed;
+// This returns the title settings, or `undefined` when titles are off. An
+// `error` in the result names a problem in the settings.
+function loadAutoTitle() {
+  const raw = process.env.AGENT_AUTO_TITLE;
+  if (!raw) return undefined;
+  let section;
   try {
-    parsed = JSON.parse(await readFile(configPath(), "utf8"));
+    section = JSON.parse(raw);
   } catch {
-    return fallback;
+    return { error: "the settings in AGENT_AUTO_TITLE are not valid JSON" };
   }
-  if (typeof parsed !== "object" || parsed === null) return fallback;
-  const section = parsed.jpenv?.auto_title;
-  if (typeof section !== "object" || section === null) return fallback;
-  const enabled = section.enabled !== false;
-  const model = typeof section.model === "string" && section.model ? section.model : FALLBACK_MODEL;
+  if (typeof section !== "object" || section === null) {
+    return { error: "the settings in AGENT_AUTO_TITLE are not a JSON object" };
+  }
+  if (section.model === undefined || section.model === null) return undefined;
+  const model = parseModelRef(section.model);
+  if (!model) {
+    return {
+      error: "the model " + JSON.stringify(section.model) + " is not in provider/model form",
+    };
+  }
   let maxLength = FALLBACK_MAX_LENGTH;
   if (typeof section.max_length === "number" && Number.isFinite(section.max_length)) {
     maxLength = Math.floor(section.max_length);
     if (maxLength < 20 || maxLength > 200) maxLength = FALLBACK_MAX_LENGTH;
   }
-  return { enabled, model, maxLength };
+  return { model, maxLength };
 }
 
 // This splits a `provider/model#variant` ref into client parts.
@@ -51,21 +54,6 @@ function parseModelRef(value) {
   const id = base.slice(slash + 1).trim();
   if (!providerID || !id) return undefined;
   return { providerID, id };
-}
-
-// This reads the model of the active session.
-function modelFromSession(info) {
-  if (!info || typeof info !== "object") return undefined;
-  if (typeof info.model === "string") return parseModelRef(info.model);
-  const ref = info.model;
-  if (ref && typeof ref === "object") {
-    const providerID = ref.providerID ?? ref.provider;
-    const id = ref.id ?? ref.modelID ?? ref.model;
-    if (typeof providerID === "string" && typeof id === "string" && providerID && id) {
-      return { providerID, id };
-    }
-  }
-  return undefined;
 }
 
 // This reads the text of one history message.
@@ -117,7 +105,7 @@ function buildHistory(messages) {
     if (role !== "user" && role !== "assistant" && role !== "unknown") continue;
     const cap = role === "user" ? MAX_USER_CHARS : MAX_ASSISTANT_CHARS;
     const text = cutText(messageText(message), cap);
-    if (!text) continue;
+    if (!text || text.startsWith(NOTICE_PREFIX)) continue;
     lines.push(role + ": " + text);
   }
   return lines.join("\n\n");
@@ -152,47 +140,77 @@ function normalizeTitle(value, maxLength) {
   return title.replace(/[.,;:!?-]+$/, "").trim();
 }
 
-// This renames the session from its history, latest response included.
-async function renameFromHistory(ctx, sessionID) {
-  const config = await loadAutoTitle();
-  if (config.enabled === false) return;
+// This returns a short text for a caught error.
+function errorText(error) {
+  if (error && typeof error.message === "string" && error.message) return error.message;
+  return String(error);
+}
+
+// This posts a notice in the chat that the title of the session failed.
+async function announceFailure(ctx, sessionID, reason) {
+  const text =
+    NOTICE_PREFIX + "getting a title for this session failed: " + cutText(reason, MAX_REASON_CHARS);
+  try {
+    await ctx.session.synthetic({ sessionID, text, description: text, resume: false });
+  } catch {
+    // The notice is best-effort. A failure never stops the session.
+  }
+}
+
+// This sets the title of the session from its history, latest response
+// included. It returns the reason of a failure, or `undefined` when the
+// title is set or the session takes no title.
+async function titleSession(ctx, sessionID, config) {
   let info;
   try {
     info = await ctx.session.get({ sessionID });
-  } catch {
-    return;
+  } catch (error) {
+    return "cannot read the session: " + errorText(error);
   }
   // A child session names its parent, so subagents stay silent.
-  if (info && info.parentID) return;
+  if (info && info.parentID) return undefined;
+  if (config.error) return config.error;
   let messages;
   try {
     messages = await ctx.session.context({ sessionID });
-  } catch {
-    return;
+  } catch (error) {
+    return "cannot read the history: " + errorText(error);
   }
-  if (!Array.isArray(messages)) return;
+  if (!Array.isArray(messages)) return "the history is not a list of messages";
   const history = buildHistory(messages);
-  // An empty history carries no name.
-  if (!history) return;
-  const currentTitleValue = titleFromInfo(info);
-  const prompt = buildPrompt(config, currentTitleValue, history);
-  const model = parseModelRef(config.model) ?? modelFromSession(info) ?? parseModelRef(FALLBACK_MODEL);
+  if (!history) return "the history holds no text";
+  const prompt = buildPrompt(config, titleFromInfo(info), history);
   let answer;
   try {
     answer = await ctx.generate.text({
-      model,
+      model: config.model,
       prompt,
     });
-  } catch {
-    return;
+  } catch (error) {
+    return "the request to the model failed: " + errorText(error);
   }
   const title = normalizeTitle(typeof answer === "string" ? answer : answer?.text, config.maxLength);
-  if (!title) return;
+  if (!title) return "the model returned no title";
   try {
     await ctx.session.update({ sessionID, title });
-  } catch {
-    // The session keeps its current title.
+  } catch (error) {
+    return "cannot save the title: " + errorText(error);
   }
+  return undefined;
+}
+
+// This titles the session when the settings name a model, and posts a
+// notice in the chat when the title fails.
+async function renameFromHistory(ctx, sessionID) {
+  const config = loadAutoTitle();
+  if (!config) return;
+  let reason;
+  try {
+    reason = await titleSession(ctx, sessionID, config);
+  } catch (error) {
+    reason = errorText(error);
+  }
+  if (reason) await announceFailure(ctx, sessionID, reason);
 }
 
 export default {
@@ -203,7 +221,7 @@ export default {
       try {
         for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
           if (event.type !== "session.execution.succeeded") continue;
-          void renameFromHistory(ctx, event.data.sessionID).catch(() => {});
+          void renameFromHistory(ctx, event.data.sessionID);
         }
       } catch {
         // The subscription ends on unload. Nothing to report.

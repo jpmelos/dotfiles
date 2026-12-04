@@ -13,7 +13,7 @@
 # /   --profile <name>  Profile to run as. Selects the
 # /                     `~/.config/opencode-<name>` directory, with its own
 # /                     login, history, and credentials, and the `env_map`,
-# /                     `env_values`, `model`, `mcp_servers`,
+# /                     `env_values`, `auto_title`, `model`, `mcp_servers`,
 # /                     `permissions`, and `fast_permissions`
 # /                     of that profile in `~/config.json` (default: the
 # /                     organization directory of the project, such as
@@ -121,6 +121,10 @@
 # /           "env_values": {
 # /             "GITHUB_TOKEN": "op://Vault/GitHub/token"
 # /           },
+# /           "auto_title": {
+# /             "model": "anthropic/claude-haiku-4-5",
+# /             "max_length": 60
+# /           },
 # /           "model": "anthropic/claude-opus-4-6",
 # /           "mcp_servers": {
 # /             "server-name": {"type": "local", "command": ["..."]}
@@ -170,6 +174,16 @@
 # /   `env_values` lists each key that the profile needs. For example,
 # /   `OPENCODE_API_KEY` funds the models of the `opencode` provider.
 # /   Without it, only the free models of that provider are enabled.
+# /
+# /   The `auto_title` object of a profile holds the settings of the
+# /   `auto-title` plugin, which names each session. `model` names the
+# /   model that writes the titles, in `provider/model` form. Pick a
+# /   model of a provider that the profile can use. Without `model`, the
+# /   plugin names no session. With `model`, each failed title posts a
+# /   notice in the chat. `max_length` caps the length of a title,
+# /   from 20 to 200 characters, and the default is 60. The launcher
+# /   passes the object to the container as JSON text in
+# /   `AGENT_AUTO_TITLE`.
 # /
 # /   With `model`, the launcher passes it to `run` with `--model` and
 # /   writes it into the profile `opencode.json`, so the interactive
@@ -390,6 +404,7 @@ CONTAINER_TMUX_PANE_STATES_DIR_PREFIX = "/run/tmux-pane-states-"
 # replace the value that the container needs, or pass the variable twice.
 RESERVED_ENV_VARS = frozenset(
     {
+        "AGENT_AUTO_TITLE",
         "AGENT_BROWSER_EXECUTABLE_PATH",
         "AGENT_CONTAINER_NAME",
         "AGENT_PROFILE",
@@ -565,6 +580,7 @@ def main():
             profile_config, profile, "env_map"
         )
     ]
+    auto_title = resolve_profile_auto_title(profile_config, profile)
     model = resolve_profile_text_setting(profile_config, profile, "model")
 
     # The pane state directory stays shared with the host. The
@@ -640,6 +656,7 @@ def main():
         project_name=project_name,
         env_values=env_values,
         env_map=env_map,
+        auto_title=auto_title,
         docker_image_name=image_spec.name,
         container_name=container_name,
         tui_channel=generate_tui_channel(),
@@ -1283,6 +1300,22 @@ def resolve_profile_text_map(profile_config, profile, key):
             continue
         entries.append((name, text))
     return entries
+
+
+def resolve_profile_auto_title(profile_config, profile):
+    # Returns the `auto_title` object of the profile as JSON text, or `None`
+    # when the profile sets none. The settings in the object are not checked
+    # here.
+    auto_title = profile_config.get("auto_title")
+    if auto_title is None:
+        return None
+    if not isinstance(auto_title, dict):
+        log(
+            f"Warning: the `auto_title` of profile '{profile}' is not a JSON "
+            "object, `auto_title` not set"
+        )
+        return None
+    return json.dumps(auto_title)
 
 
 def resolve_profile_text_setting(profile_config, profile, key):
@@ -2756,6 +2789,8 @@ class RunConfig:
     env_values: list
     # The `(container_name, host_name)` pairs of the `env_map` of the profile.
     env_map: list
+    # The `auto_title` object of the profile as JSON text, or `None`.
+    auto_title: str | None
     docker_image_name: str
     container_name: str
     tui_channel: str
@@ -2797,6 +2832,7 @@ def build_run_command(harness_args, run_config):
         *devel_mount_args(run_config),
         *profile_mount_args(run_config),
         *agent_env_args(run_config),
+        *auto_title_args(run_config.auto_title),
         *tui_fresh_args(run_config),
         *agent_binary_args(run_config.paths),
         *ripgrep_config_args(run_config.paths),
@@ -3013,6 +3049,15 @@ def agent_env_args(run_config):
         "--env",
         "NO_COLOR",
     ]
+
+
+def auto_title_args(auto_title):
+    # Returns the `docker run` arguments that pass `auto_title`, the JSON text
+    # of the `auto_title` object of the profile, in `AGENT_AUTO_TITLE`. A
+    # profile without one passes nothing.
+    if auto_title is None:
+        return []
+    return ["--env", f"AGENT_AUTO_TITLE={auto_title}"]
 
 
 def tui_fresh_args(run_config):
