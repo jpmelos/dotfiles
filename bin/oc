@@ -232,12 +232,14 @@
 # /   inside the container.
 # /
 # /   The dotfiles repository holds the scripts that the agent calls and
-# /   the `.opencode-origin` directory that every run copies into the
-# /   profile. When the project is not the dotfiles repository, the
-# /   container sees that repository read-only, so the agent cannot
-# /   change the origin. The launcher refuses to start when
-# /   `.opencode-origin` is a link, because a link can lead out of the
-# /   read-only mount. The copy overwrites
+# /   the `.config/opencode` directory, the origin, that every run copies
+# /   into the profile directory `~/.config/opencode-<name>`. The
+# /   container sees the profile directory at `~/.config/opencode`. When
+# /   the project is not the dotfiles repository, the container sees that
+# /   repository read-only, so the agent cannot change the origin. The
+# /   launcher refuses to start when the path to the origin goes through
+# /   a link, because a link can lead out of the read-only mount. The
+# /   copy overwrites
 # /   the files that the origin holds, and it mirrors
 # /   the directories that the origin holds, so a file that the agent
 # /   adds to `skills` does not survive the next run. A top-level entry
@@ -780,12 +782,17 @@ def resolve_host_paths():
         die(f"{devel_dir} does not exist")
 
     dotfiles_dir = os.path.join(devel_dir, "dotfiles")
+    resolved_dotfiles_dir = os.path.realpath(dotfiles_dir)
 
-    # A link could take the origin out of the read-only mount of the dotfiles
-    # repository, where the agent can change it.
-    origin_dir = os.path.join(dotfiles_dir, ".opencode-origin")
-    if os.path.islink(origin_dir):
-        die(f"{origin_dir} is a link, expected a real directory")
+    # A link below the dotfiles repository could take the origin out of the
+    # read-only mount of the repository, where the agent can change it.
+    origin_relative_path = os.path.join(".config", "opencode")
+    origin_dir = os.path.join(dotfiles_dir, origin_relative_path)
+    resolved_origin_dir = os.path.realpath(origin_dir)
+    if resolved_origin_dir != os.path.join(
+        resolved_dotfiles_dir, origin_relative_path
+    ):
+        die(f"{origin_dir} goes through a link, expected real directories")
     if not os.path.isdir(origin_dir):
         die(f"{origin_dir} does not exist or is not a directory")
 
@@ -794,9 +801,9 @@ def resolve_host_paths():
         devel_dir=devel_dir,
         resolved_devel_dir=resolved_devel_dir,
         dotfiles_dir=dotfiles_dir,
-        resolved_dotfiles_dir=os.path.realpath(dotfiles_dir),
+        resolved_dotfiles_dir=resolved_dotfiles_dir,
         origin_dir=origin_dir,
-        resolved_origin_dir=os.path.realpath(origin_dir),
+        resolved_origin_dir=resolved_origin_dir,
         dockerfile_path=os.path.join(
             dotfiles_dir, "references", "ai_containers", "Dockerfile_oc"
         ),
@@ -2922,7 +2929,7 @@ def devel_mount_args(run_config):
     ]
 
     # The dotfiles repository is the source of the agent scripts and of the
-    # `.opencode-origin` directory that every run copies into the profile.
+    # `.config/opencode` directory that every run copies into the profile.
     # Mount
     # it read-only over the `~/devel` mount when it is not the project, so the
     # agent cannot change what the next run installs. Docker applies the

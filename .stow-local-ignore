@@ -1,10 +1,10 @@
 ^/.autoenv.enter
 ^/.autoenv.leave
+^/.config/opencode
 ^/.git
 ^/.gitignore
 ^/.mdformat.toml
 ^/.nvim.lua
-^/.opencode-origin
 ^/.stow-local-ignore
 ^/.stowrc
 ^/README.md
