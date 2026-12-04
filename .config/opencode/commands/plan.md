@@ -1,8 +1,5 @@
 ---
-name: plan
 description: Create a detailed implementation plan through discussion.
-metadata:
-  opencode/autoinvoke: false
 ---
 
 Create a detailed plan that is clear and actionable for the change described in
@@ -183,5 +180,8 @@ If there are additional instructions, follow them. If the additional
 instructions conflict with the instructions above, the additional instructions
 have priority.
 
-Additional instructions appear in the user message after this skill block.
-Follow them.
+Follow these additional instructions:
+
+```
+$ARGUMENTS
+```

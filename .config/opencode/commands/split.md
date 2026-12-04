@@ -1,8 +1,5 @@
 ---
-name: split
 description: Split uncommitted changes into story-like micro-commits.
-metadata:
-  opencode/autoinvoke: false
 ---
 
 Split the current uncommitted changes into small modular self-contained
@@ -120,5 +117,8 @@ If there are additional instructions, follow them. If the additional
 instructions conflict with the instructions above, the additional instructions
 have priority.
 
-Additional instructions appear in the user message after this skill block.
-Follow them.
+Follow these additional instructions:
+
+```
+$ARGUMENTS
+```

@@ -1,8 +1,5 @@
 ---
-name: manage-media
 description: Manage a Plex Media Server library.
-metadata:
-  opencode/autoinvoke: false
 ---
 
 Run all scripts from the media root. The media root is the directory that

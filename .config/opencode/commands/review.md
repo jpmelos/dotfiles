@@ -1,8 +1,5 @@
 ---
-name: review
 description: Review uncommitted changes, changes since a ref, a PR, or files.
-metadata:
-  opencode/autoinvoke: false
 ---
 
 Review the target given at the end of this message.
@@ -239,5 +236,6 @@ If there are additional instructions, follow them. If the additional
 instructions conflict with the instructions above, the additional instructions
 have priority.
 
-Target to review (additional instructions after "--" appear in the user message
-after this skill block).
+Target to review (additional instructions after "--"):
+
+$ARGUMENTS

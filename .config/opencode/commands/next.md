@@ -1,12 +1,9 @@
 ---
-name: next
 description: Determine the next action from a tracker reference.
-metadata:
-  opencode/autoinvoke: false
 ---
 
-Determine the next action from the tracker reference in the user message after
-this skill block.
+Determine the next action from the tracker reference at the end of this
+message.
 
 The reference can be one of many things. Act accordingly:
 
@@ -109,5 +106,6 @@ If there are additional instructions, follow them. If the additional
 instructions conflict with the instructions above, the additional instructions
 have priority.
 
-Tracker reference (additional instructions after `--` appear in the user
-message after this skill block).
+Tracker reference (additional instructions after `--`):
+
+$ARGUMENTS
