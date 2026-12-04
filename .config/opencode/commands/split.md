@@ -1,5 +1,5 @@
 ---
-description: Split uncommitted changes into story-like micro-commits.
+description: Split changes into commits. Usage: [additional instructions]
 ---
 
 Split the current uncommitted changes into small modular self-contained

@@ -1,5 +1,5 @@
 ---
-description: Create a detailed implementation plan through discussion.
+description: Plan a change. Usage: [additional instructions]
 ---
 
 Create a detailed plan that is clear and actionable for the change described in

@@ -1,5 +1,5 @@
 ---
-description: Determine the next action from a tracker reference.
+description: Find next action. Usage: tracker_reference [-- additional instructions]
 ---
 
 Determine the next action from the tracker reference at the end of this

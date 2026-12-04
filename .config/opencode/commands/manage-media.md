@@ -1,5 +1,5 @@
 ---
-description: Manage a Plex Media Server library.
+description: Manage Plex library.
 ---
 
 Run all scripts from the media root. The media root is the directory that

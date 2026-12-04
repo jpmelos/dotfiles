@@ -1,5 +1,5 @@
 ---
-description: Review uncommitted changes, changes since a ref, a PR, or files.
+description: Review changes. Usage: [target] [-- additional instructions]
 ---
 
 Review the target given at the end of this message.

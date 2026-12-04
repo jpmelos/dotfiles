@@ -1,5 +1,5 @@
 ---
-description: Implement or answer what is described in `AITODO` comments.
+description: Handle `AITODO` comments.
 ---
 
 Here are all occurrences of `AITODO` in this codebase:

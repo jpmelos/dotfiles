@@ -1,5 +1,5 @@
 ---
-description: Resolve rebase conflicts and continue the rebase.
+description: Resolve rebase conflicts. Usage: [additional instructions]
 ---
 
 You are in the middle of a rebase with a conflict. The rebase stops for each
