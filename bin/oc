@@ -235,10 +235,9 @@
 # /   the `.opencode-origin` directory that every run copies into the
 # /   profile. When the project is not the dotfiles repository, the
 # /   container sees that repository read-only, so the agent cannot
-# /   change the origin. The launcher warns when `~/.opencode-origin`
-# /   resolves into `~/devel` but outside of that repository, because
-# /   the `~/devel` mount is read-write there. An origin outside of
-# /   `~/devel` is not visible in the container. The copy overwrites
+# /   change the origin. The launcher refuses to start when
+# /   `.opencode-origin` is a link, because a link can lead out of the
+# /   read-only mount. The copy overwrites
 # /   the files that the origin holds, and it mirrors
 # /   the directories that the origin holds, so a file that the agent
 # /   adds to `skills` does not survive the next run. A top-level entry
@@ -782,7 +781,11 @@ def resolve_host_paths():
 
     dotfiles_dir = os.path.join(devel_dir, "dotfiles")
 
-    origin_dir = f"{home}/.opencode-origin"
+    # A link could take the origin out of the read-only mount of the dotfiles
+    # repository, where the agent can change it.
+    origin_dir = os.path.join(dotfiles_dir, ".opencode-origin")
+    if os.path.islink(origin_dir):
+        die(f"{origin_dir} is a link, expected a real directory")
     if not os.path.isdir(origin_dir):
         die(f"{origin_dir} does not exist or is not a directory")
 
@@ -1155,23 +1158,6 @@ def check_origin_dir(paths, profile, profile_dir):
         resolved_profile_dir, paths.resolved_origin_dir
     ):
         die(f"profile '{profile}' resolves into the origin directory")
-    # The container sees the host only through its mounts. The `~/devel` mount
-    # is read-write, and the dotfiles repository is the one part of it that is
-    # mounted read-only, so an origin elsewhere under `~/devel` is open to the
-    # agent. An origin outside of `~/devel` is not visible in the container,
-    # so the agent cannot reach it, and no warning is due.
-    resolved_origin_dir = paths.resolved_origin_dir
-    if is_below(
-        resolved_origin_dir, paths.resolved_devel_dir
-    ) and not is_below(
-        resolved_origin_dir, paths.resolved_dotfiles_dir
-    ):
-        log(
-            f"Warning: {paths.origin_dir} resolves to {resolved_origin_dir}, "
-            f"inside {paths.devel_dir} but outside {paths.dotfiles_dir}. The "
-            f"read-write mount of {paths.devel_dir} exposes it, so the agent "
-            "can change the origin."
-        )
 
 
 # -----------------------------------------------------------------------------

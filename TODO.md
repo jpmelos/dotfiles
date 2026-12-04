@@ -1,6 +1,3 @@
-- Stop symlinking `~/devel/dotfiles/.opencode-origin` into `~`. There's no
-  need, apparently. Just copy into `~/.config/opencode-{profile}` from
-  `~/devel/dotfiles/opencode-origin`.
 - Why do we need one OpenCode `~/config/opencode-{profile}` directory per
   profile anyway?
 - Why do we need `~/.cl-launcher/`?
