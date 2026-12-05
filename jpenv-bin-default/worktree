@@ -152,7 +152,8 @@ case "$subcommand" in
         else
             # Without `--base`, base a new branch on the local main branch.
             base="${base:-$(git main-branch)}"
-            git worktree add -b "$branch_name" "$worktree_path" "$base"
+            git worktree add --no-track -b "$branch_name" \
+                "$worktree_path" "$base"
         fi
 
         echo
