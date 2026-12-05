@@ -39,6 +39,9 @@ worktrees_base_dir="$(dirname "$main_repo_dir")/"\
 
 # Personal files that git does not track. A worktree gets a link to each one
 # that exists in the main repository and is missing from the worktree.
+# TODO: Instead of this list appearing here, each project should define this
+# list as an environment variable, or maybe a file at the project root, maybe
+# called `jpenv-worktree-include`.
 personal_files=(
     ".autoenv.enter"
     ".autoenv.leave"
