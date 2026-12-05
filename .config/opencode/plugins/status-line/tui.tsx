@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin/tui"
 
-// Show the container and profile names in the footer.
-// The launcher sets both for the container.
+// Show the container and profile names, the current directory, and the Git
+// branch in the footer. The launcher sets the container and profile names.
 export default Plugin.define({
   id: "jpenv.status-line",
   setup: (context) => {
@@ -14,25 +14,21 @@ export default Plugin.define({
     if (profileName) {
       parts.push(`👤 ${profileName}`)
     }
-    const label = parts.join(" ")
+    const prefix = parts.join(" ")
     // Without a container or profile there is nothing to show, such as
     // outside a container.
-    if (!label) {
+    if (!prefix) {
       return
     }
     // The footer slot places the label after the live work counts. The right
     // edge stays fixed while those counts come and go.
     const removePrompt = context.ui.slot({
       append: "prompt.footer",
-      render: () => (
-        <text fg={context.theme.text.muted} wrapMode="none" flexShrink={0}>
-          {label}
-        </text>
-      ),
+      render: (props) => <StatusLine context={context} prefix={prefix} sessionID={props.sessionID} />,
     })
     const removeHome = context.ui.slot({
       append: "home.footer.status",
-      render: () => <text fg={context.theme.text.muted}>{label}</text>,
+      render: () => <StatusLine context={context} prefix={prefix} />,
     })
     return () => {
       removePrompt()
@@ -40,3 +36,29 @@ export default Plugin.define({
     }
   },
 })
+
+function StatusLine(props: { context: Plugin.Context; prefix: string; sessionID?: string }) {
+  const location = () => {
+    if (props.sessionID) {
+      return props.context.data.session.get(props.sessionID)?.location
+    }
+    return props.context.data.location.default()
+  }
+  const label = () => {
+    const parts = [props.prefix]
+    const current = location()
+    if (current) {
+      parts.push(`📌 ${props.context.ui.format.path(current.directory)}`)
+      const branch = props.context.data.location.vcs.info(current)?.branch.current
+      if (branch) {
+        parts.push(`🌿 ${branch}`)
+      }
+    }
+    return parts.join(" ")
+  }
+  return (
+    <text fg={props.context.theme.text.muted} wrapMode="none" flexShrink={0}>
+      {label()}
+    </text>
+  )
+}
