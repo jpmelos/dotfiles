@@ -1,9 +1,9 @@
 // Update the tmux pane state from OpenCode lifecycle events.
 //
-// This mirrors the `hooks` in `.claude-origin/settings.json`. The `running`,
-// `ready`, and `default` binaries are mounted at `/usr/local/bin` by `bin/oc`.
-// Without `TMUX_PANE` they exit with success and do nothing. Subagent child
-// sessions stay silent, so only the main session changes the pane.
+// The `running`, `ready`, and `default` binaries are mounted at
+// `/usr/local/bin` by `bin/oc`. Without `TMUX_PANE` they exit with success
+// and do nothing. Subagent child sessions stay silent, so only the main
+// session changes the pane.
 import { execFile } from "node:child_process"
 
 function run(command, args) {

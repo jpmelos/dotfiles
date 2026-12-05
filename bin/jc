@@ -26,7 +26,7 @@
 # /
 # / Values:
 # /   `path` is a list of keys with a dot between each two, such as
-# /   `claude_code.profiles`. `get` prints the value in JSON syntax:
+# /   `opencode.profiles`. `get` prints the value in JSON syntax:
 # /   - A string in double quotes, with JSON escapes.
 # /   - A number, `true`, `false`, or `null` as it is.
 # /   - A list or an object with an indent of two spaces.
@@ -110,7 +110,7 @@ def main():
         return save_config()
     if subcommand == "get":
         if len(arguments) != 2:
-            die("`get` takes one path, such as `jc get claude_code.profiles`.")
+            die("`get` takes one path, such as `jc get opencode.profiles`.")
         return get_value(arguments[1])
     die(f"Unknown subcommand '{subcommand}'. Use 'fetch', 'save', or 'get'.")
 

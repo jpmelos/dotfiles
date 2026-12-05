@@ -240,8 +240,7 @@
 # /   The origin `AGENTS.md` loads as the global instructions file.
 # /   Project configurations stay disabled
 # /   (`OPENCODE_CONFIG_PROJECT_DISABLE=1`), so the origin and the
-# /   profile settings above are the only configuration sources, like
-# /   `--setting-sources=user` for Claude Code.
+# /   profile settings above are the only configuration sources.
 # /
 # / Environment:
 # /   The launcher reads these variables of the host:
@@ -364,12 +363,11 @@
 # /   file. When the launcher runs inside tmux, the container also gets
 # /   the `TMUX_PANE` variable. The `plugins/pane-state.js` plugin calls
 # /   the `running`, `ready`, and `default` scripts to mark the pane
-# /   that runs the agent, like the `hooks`
-# /   in `.claude-origin/settings.json` do for Claude Code, and `ready`
-# /   requests the notification chime. The `pane-state-sync` script on
-# /   the host picks both up. Outside tmux the variable is absent, and
-# /   these scripts do nothing. A reaper clears the pane to `default`
-# /   when the container exits, whatever the ending is.
+# /   that runs the agent, and `ready` requests the notification chime.
+# /   The `pane-state-sync` script on the host picks both up. Outside
+# /   tmux the variable is absent, and these scripts do nothing. A reaper
+# /   clears the pane to `default` when the container exits, whatever the
+# /   ending is.
 
 import contextlib
 import datetime
