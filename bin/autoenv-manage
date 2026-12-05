@@ -2,13 +2,15 @@
 set -euo pipefail
 trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 
-# autoenv-manage - Standalone CLI to authorize, unauthorize, and deauthorize
-# autoenv directories.
+# autoenv-manage - Standalone CLI to manage the trust list of autoenv
+# directories.
 #
 # Usage:
 #   autoenv-manage authorize   [directory] [enter|leave|both]
-#   autoenv-manage unauthorize [directory] [enter|leave|both]
-#   autoenv-manage deauthorize [directory] [enter|leave|both]
+#   autoenv-manage forbid      [directory] [enter|leave|both]
+#   autoenv-manage revoke      [directory] [enter|leave|both]
+#   autoenv-manage copy        <source-folder> <target-folder>
+#                              [enter|leave|both]
 
 AUTOENV_ENV_FILENAME="${AUTOENV_ENV_FILENAME:-.env}"
 AUTOENV_ENV_LEAVE_FILENAME="${AUTOENV_ENV_LEAVE_FILENAME:-.env.leave}"
@@ -68,7 +70,7 @@ _hashline() {
     printf '%s\n' "${envfile}:${hash}"
 }
 
-_deauthorize_env() {
+_revoke_env() {
     local envfile="$1"
     mkdir -p -- "$(dirname "$AUTOENV_AUTH_FILE")"
     touch -- "$AUTOENV_AUTH_FILE"
@@ -78,11 +80,11 @@ _deauthorize_env() {
     rm -- "${AUTOENV_AUTH_FILE}.tmp" 2> /dev/null || true
 }
 
-_unauthorize_env() {
+_forbid_env() {
     local envfile="$1"
     mkdir -p -- "$(dirname "$AUTOENV_NOTAUTH_FILE")"
     touch -- "$AUTOENV_NOTAUTH_FILE"
-    _deauthorize_env "$envfile"
+    _revoke_env "$envfile"
     _hashline "$envfile" >> "$AUTOENV_NOTAUTH_FILE"
 }
 
@@ -90,8 +92,53 @@ _authorize_env() {
     local envfile="$1"
     mkdir -p -- "$(dirname "$AUTOENV_AUTH_FILE")"
     touch -- "$AUTOENV_AUTH_FILE"
-    _deauthorize_env "$envfile"
+    _revoke_env "$envfile"
     _hashline "$envfile" >> "$AUTOENV_AUTH_FILE"
+}
+
+# Print the hash that the trust list holds for a file, without reading the
+# file. Return non-zero when the list holds no record for it.
+_hash_of_trust_record() {
+    local envfile="$1"
+    local line hash=""
+
+    [ -f "$AUTOENV_AUTH_FILE" ] || return 1
+
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [ "${line#"${envfile}:"}" != "$line" ]; then
+            hash="${line#"${envfile}:"}"
+        fi
+    done < "$AUTOENV_AUTH_FILE"
+
+    [ -n "$hash" ] || return 1
+    printf '%s\n' "$hash"
+}
+
+# Trust a file with an already known hash. The hash comes from another file,
+# so this never reads the content of the file that it trusts.
+_add_trust_record() {
+    local envfile="$1" hash="$2"
+    _revoke_env "$envfile"
+    printf '%s:%s\n' "$envfile" "$hash" >> "$AUTOENV_AUTH_FILE"
+}
+
+# Copy the trust record of one file to another. A missing target file needs
+# no trust, and an untrusted source leaves the target alone.
+_copy_trust() {
+    local source_file="$1" target_file="$2"
+    local hash
+
+    if [ ! -f "$target_file" ]; then
+        return 0
+    fi
+
+    if ! hash=$(_hash_of_trust_record "$source_file"); then
+        printf 'Not trusted: %s\n' "$source_file"
+        return 0
+    fi
+
+    _add_trust_record "$target_file" "$hash"
+    printf 'Trusted: %s\n' "$target_file"
 }
 
 _get_abs_dir() {
@@ -148,44 +195,69 @@ cmd_authorize() {
     fi
 }
 
-cmd_unauthorize() {
+cmd_forbid() {
     local dir="${1:-.}" which="${2:-both}"
     local abs_dir
     abs_dir=$(_validate_args "$dir" "$which")
 
     if [ "$which" = "enter" ] || [ "$which" = "both" ]; then
         if [ -f "${abs_dir}/${AUTOENV_ENV_FILENAME}" ]; then
-            _unauthorize_env "${abs_dir}/${AUTOENV_ENV_FILENAME}"
+            _forbid_env "${abs_dir}/${AUTOENV_ENV_FILENAME}"
             printf 'Denied: %s/%s\n' "$abs_dir" "$AUTOENV_ENV_FILENAME"
         fi
     fi
 
     if [ "$which" = "leave" ] || [ "$which" = "both" ]; then
         if [ -f "${abs_dir}/${AUTOENV_ENV_LEAVE_FILENAME}" ]; then
-            _unauthorize_env "${abs_dir}/${AUTOENV_ENV_LEAVE_FILENAME}"
+            _forbid_env "${abs_dir}/${AUTOENV_ENV_LEAVE_FILENAME}"
             printf 'Denied: %s/%s\n' "$abs_dir" "$AUTOENV_ENV_LEAVE_FILENAME"
         fi
     fi
 }
 
-cmd_deauthorize() {
+cmd_revoke() {
     local dir="${1:-.}" which="${2:-both}"
     local abs_dir
     abs_dir=$(_validate_args "$dir" "$which")
 
     if [ "$which" = "enter" ] || [ "$which" = "both" ]; then
         if [ -f "${abs_dir}/${AUTOENV_ENV_FILENAME}" ]; then
-            _deauthorize_env "${abs_dir}/${AUTOENV_ENV_FILENAME}"
-            printf 'Deauthorized: %s/%s\n' "$abs_dir" "$AUTOENV_ENV_FILENAME"
+            _revoke_env "${abs_dir}/${AUTOENV_ENV_FILENAME}"
+            printf 'Revoked: %s/%s\n' "$abs_dir" "$AUTOENV_ENV_FILENAME"
         fi
     fi
 
     if [ "$which" = "leave" ] || [ "$which" = "both" ]; then
         if [ -f "${abs_dir}/${AUTOENV_ENV_LEAVE_FILENAME}" ]; then
-            _deauthorize_env "${abs_dir}/${AUTOENV_ENV_LEAVE_FILENAME}"
-            printf 'Deauthorized: %s/%s\n' "$abs_dir" \
+            _revoke_env "${abs_dir}/${AUTOENV_ENV_LEAVE_FILENAME}"
+            printf 'Revoked: %s/%s\n' "$abs_dir" \
                 "$AUTOENV_ENV_LEAVE_FILENAME"
         fi
+    fi
+}
+
+cmd_copy() {
+    local source_dir="${1:-}" target_dir="${2:-}" which="${3:-both}"
+    local abs_source abs_target
+
+    if [ -z "$source_dir" ] || [ -z "$target_dir" ]; then
+        printf '%s\n' \
+            "autoenv-manage: error: copy needs a source folder and a" \
+            "target folder" >&2
+        exit 1
+    fi
+
+    abs_source=$(_validate_args "$source_dir" "$which")
+    abs_target=$(_validate_args "$target_dir" "$which")
+
+    if [ "$which" = "enter" ] || [ "$which" = "both" ]; then
+        _copy_trust "${abs_source}/${AUTOENV_ENV_FILENAME}" \
+            "${abs_target}/${AUTOENV_ENV_FILENAME}"
+    fi
+
+    if [ "$which" = "leave" ] || [ "$which" = "both" ]; then
+        _copy_trust "${abs_source}/${AUTOENV_ENV_LEAVE_FILENAME}" \
+            "${abs_target}/${AUTOENV_ENV_LEAVE_FILENAME}"
     fi
 }
 
@@ -196,19 +268,26 @@ cmd_deauthorize() {
 usage() {
     cat << 'EOF'
 Usage: autoenv-manage <command> [directory] [enter|leave|both]
+       autoenv-manage copy <source-folder> <target-folder>
+                          [enter|leave|both]
 
 Commands:
   authorize    Authorize .env and/or .env.leave files so they are
                automatically sourced by autoenv.
-  unauthorize  Deny .env and/or .env.leave files. They will not be
+  forbid       Deny .env and/or .env.leave files. They will not be
                sourced and you will not be prompted.
-  deauthorize  Remove authorization records. You will be prompted for
+  revoke       Remove trust records. You will be prompted for
                authorization again the next time you enter the directory.
+  copy         Copy trust records from a source folder to a target folder.
+               A target file is trusted only when the source file holds a
+               trust record. Files without one are skipped.
 
 Arguments:
   directory    Path to the directory (defaults to the current directory).
   enter|leave|both
                Which file to act on (defaults to "both").
+  source-folder, target-folder
+               Folders that hold the files for copy. Both must exist.
 
 Environment variables (optional, defaults match activate.sh):
   AUTOENV_ENV_FILENAME        Name of the enter file (default: ".env").
@@ -227,8 +306,9 @@ shift
 
 case "$command" in
     authorize) cmd_authorize "$@" ;;
-    unauthorize) cmd_unauthorize "$@" ;;
-    deauthorize) cmd_deauthorize "$@" ;;
+    forbid) cmd_forbid "$@" ;;
+    revoke) cmd_revoke "$@" ;;
+    copy) cmd_copy "$@" ;;
     -h | --help | help)
         usage
         exit 0
