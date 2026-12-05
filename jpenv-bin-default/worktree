@@ -27,19 +27,13 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 #/                       branch is kept.
 #/   ls                  List all existing worktrees.
 
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/worktree-lib"
+
 # The directory that the caller ran `j` from. Resolve it before any subcommand
 # deletes it.
 caller_dir="$(pwd -P)"
 
-if ! git_common_dir="$(
-    git rev-parse --path-format=absolute --git-common-dir 2> /dev/null
-)"; then
-    echo "Error: not inside a git repository." >&2
-    exit 1
-fi
-main_repo_dir="$(dirname "$git_common_dir")"
-worktrees_base_dir="$(dirname "$main_repo_dir")/"\
-"$(basename "$main_repo_dir")_worktree"
+resolve_repo_paths
 
 # Personal files that git does not track. A worktree gets a link to each one
 # that exists in the main repository and is missing from the worktree.
@@ -55,122 +49,19 @@ personal_files=(
     "jpenv-scratch"
 )
 
-# Branch names can contain characters such as `/`. Derive a flat directory
-# name from the branch name.
-dir_name_from_branch() {
-    echo "$1" \
-        | tr '[:upper:]' '[:lower:]' \
-        | sed -E 's/[^a-z0-9_-]+/-/g; s/^[^a-z0-9]+//'
-}
-
-# Print the path of the worktree that has the branch checked out. Print
-# nothing when no worktree has it.
-worktree_path_for_branch() {
-    git worktree list --porcelain \
-        | awk -v ref="branch refs/heads/$1" '
-            /^worktree / { path = substr($0, 10) }
-            $0 == ref { print path; exit }
-        '
-}
-
-# Set by `origin_branch_exists` after a successful fetch.
-origin_fetched=false
-
-# Set by `resolve_base` to the ref to use as the start point of a new branch.
-resolved_base=""
-
-# Tell whether the branch exists on `origin`, after fetching every branch.
-# Stop the script when `origin` cannot be fetched, so that a network or
-# authentication problem does not pass for a missing branch.
-origin_branch_exists() {
-    local branch="$1"
-    local status=0
-    if [ "$origin_fetched" = false ]; then
-        # Fetch every branch with an explicit refspec, so that the
-        # remote-tracking ref exists whatever the fetch configuration of the
-        # repository is. Without `--prune`, a deleted branch would look
-        # present.
-        git fetch --prune --quiet origin \
-            "+refs/heads/*:refs/remotes/origin/*" || status=$?
-        if [ "$status" -ne 0 ]; then
-            echo "Error: could not check whether branch '$branch' exists" \
-                "on origin (git fetch exit status $status)." >&2
-            exit 1
-        fi
-        origin_fetched=true
-    fi
-    git show-ref --verify --quiet "refs/remotes/origin/$branch"
-}
-
-# Set `resolved_base` to the ref that `--base` names. Prefer a local ref and
-# fall back to `origin`. Stop the script when neither has it.
-resolve_base() {
-    local base="$1"
-    if git rev-parse --verify --quiet "$base^{commit}" > /dev/null; then
-        resolved_base="$base"
-        return 0
-    fi
-    if origin_branch_exists "$base"; then
-        resolved_base="origin/$base"
-        return 0
-    fi
-    echo "Error: '--base' ref '$base' is not a valid commit, locally or" \
-        "on origin." >&2
-    exit 1
-}
-
-print_usage() {
-    grep '^#/' "${BASH_SOURCE[0]}" | cut -c4- >&2
-}
-
 subcommand="${1:-}"
 case "$subcommand" in
     new)
         shift
-        branch_name=""
-        base=""
-        while [ $# -gt 0 ]; do
-            case "$1" in
-                --base)
-                    base="${2:-}"
-                    if [ -z "$base" ]; then
-                        echo "Error: '--base' requires a ref." >&2
-                        exit 1
-                    fi
-                    shift 2
-                    ;;
-                -*)
-                    echo "Error: Unknown option: $1" >&2
-                    echo >&2
-                    print_usage
-                    exit 1
-                    ;;
-                *)
-                    if [ -n "$branch_name" ]; then
-                        echo "Error: 'new' accepts only one branch name." >&2
-                        exit 1
-                    fi
-                    branch_name="$1"
-                    shift
-                    ;;
-            esac
-        done
-
-        if [ -z "$branch_name" ]; then
-            echo "Error: 'new' needs a branch name." >&2
-            echo >&2
-            print_usage
-            exit 1
-        fi
+        parse_new_args "$@"
 
         # Fail before any setup work if `--base` cannot apply. An existing
         # branch keeps its own history, so a base only makes sense for a new
         # branch.
-        if [ -n "$base" ]; then
+        if [ "$base_is_set" = true ]; then
             resolve_base "$base"
             base="$resolved_base"
-            if git show-ref --verify --quiet "refs/heads/$branch_name" \
-                || origin_branch_exists "$branch_name"; then
+            if branch_exists "$branch_name"; then
                 echo "Error: branch '$branch_name' already exists." \
                     "'--base' applies only to a new branch." >&2
                 exit 1
@@ -192,7 +83,7 @@ case "$subcommand" in
         # stale entry at the same path does not block the new worktree.
         git worktree prune
 
-        if git show-ref --verify --quiet "refs/heads/$branch_name"; then
+        if local_branch_exists "$branch_name"; then
             # A local branch keeps its own upstream.
             git worktree add "$worktree_path" "$branch_name"
         elif origin_branch_exists "$branch_name"; then
@@ -290,9 +181,6 @@ case "$subcommand" in
         git worktree list
         ;;
     *)
-        echo "Error: Unknown subcommand: $subcommand" >&2
-        echo >&2
-        print_usage
-        exit 1
+        fail_unknown_subcommand "$subcommand"
         ;;
 esac
