@@ -10,6 +10,9 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 #/ with a `_worktree` suffix. Each worktree directory is named after its
 #/ branch.
 #/
+#/ A project lists the personal files to link into each worktree in
+#/ `jpenv-worktree-include`, one path per line.
+#/
 #/ Subcommands:
 #/   new [--base <ref>] <branch>
 #/                       Create a worktree for the branch and move into it.
@@ -34,20 +37,6 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/worktree-lib"
 caller_dir="$(pwd -P)"
 
 resolve_repo_paths
-
-# Personal files that git does not track. A worktree gets a link to each one
-# that exists in the main repository and is missing from the worktree.
-# TODO: Instead of this list appearing here, each project should define this
-# list as an environment variable, or maybe a file at the project root, maybe
-# called `jpenv-worktree-include`.
-personal_files=(
-    ".autoenv.enter"
-    ".autoenv.leave"
-    ".nvim.lua"
-    "jpenv-bin"
-    "jpenv-ripgreprc"
-    "jpenv-scratch"
-)
 
 subcommand="${1:-}"
 case "$subcommand" in
@@ -100,16 +89,22 @@ case "$subcommand" in
 
         echo
 
-        for personal_file in "${personal_files[@]}"; do
-            [ -e "$main_repo_dir/$personal_file" ] || continue
-            if [ -e "$worktree_path/$personal_file" ] \
-                || [ -L "$worktree_path/$personal_file" ]; then
-                continue
-            fi
-            ln -s "$main_repo_dir/$personal_file" \
-                "$worktree_path/$personal_file"
-            echo "Symlinked $personal_file"
-        done
+        # Link the personal files that the project lists in
+        # `jpenv-worktree-include`, one path per line.
+        include_file="$main_repo_dir/jpenv-worktree-include"
+        if [ -f "$include_file" ]; then
+            while IFS= read -r include_path || [ -n "$include_path" ]; do
+                [ -n "$include_path" ] || continue
+                [ -e "$main_repo_dir/$include_path" ] || continue
+                if [ -e "$worktree_path/$include_path" ] \
+                    || [ -L "$worktree_path/$include_path" ]; then
+                    continue
+                fi
+                ln -s "$main_repo_dir/$include_path" \
+                    "$worktree_path/$include_path"
+                echo "Symlinked $include_path"
+            done < "$include_file"
+        fi
 
         if [ -e "$worktree_path/.autoenv.enter" ] \
             && command -v autoenv-manage &> /dev/null; then
