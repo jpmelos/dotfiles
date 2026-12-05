@@ -20,9 +20,15 @@ export default Plugin.define({
     if (!label) {
       return
     }
+    // The footer slot places the label after the live work counts. The right
+    // edge stays fixed while those counts come and go.
     const removePrompt = context.ui.slot({
-      append: "prompt.footer.status",
-      render: () => <text fg={context.theme.text.muted}>{label}</text>,
+      append: "prompt.footer",
+      render: () => (
+        <text fg={context.theme.text.muted} wrapMode="none" flexShrink={0}>
+          {label}
+        </text>
+      ),
     })
     const removeHome = context.ui.slot({
       append: "home.footer.status",
