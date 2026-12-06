@@ -610,8 +610,8 @@ def parse_opencode_model(value):
     return model_id, effort
 
 
-# The JSON schema for the LLM payee suggestions, shared by the Chat
-# Completions `response_format` and the Responses `text.format` fields.
+# The JSON schema for the LLM payee suggestions, used by the Chat Completions
+# `response_format` field.
 PAYEE_MATCHES_SCHEMA = {
     "type": "object",
     "properties": {
@@ -750,106 +750,48 @@ def suggest_payees_with_llm(
             {"role": "system", "content": system_text},
             {"role": "user", "content": prompt},
         ]
-        text = ""
-        try:
-            request = {
-                "model": model_id,
-                "messages": messages,
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": "payee_matches",
-                        "strict": True,
-                        "schema": PAYEE_MATCHES_SCHEMA,
-                    },
+        request = {
+            "model": model_id,
+            "messages": messages,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "payee_matches",
+                    "strict": True,
+                    "schema": PAYEE_MATCHES_SCHEMA,
                 },
-            }
-            if effort:
-                request["reasoning_effort"] = effort
-            try:
-                res = openai_call_with_retry(
-                    "Payee suggestion chat",
-                    lambda: client.chat.completions.create(
-                        extra_headers=go_headers, **request
-                    ),
-                )
-            except (
-                OpenAIError,
-                OSError,
-                ValueError,
-                TypeError,
-                RuntimeError,
-            ) as error:
-                if not effort:
-                    raise
-                if "reasoning_effort" in request:
-                    _log(f"Payee suggestion retry without effort: {error}")
-                    del request["reasoning_effort"]
-                    res = openai_call_with_retry(
-                        "Payee suggestion chat without effort",
-                        lambda: client.chat.completions.create(
-                            extra_headers=go_headers, **request
-                        ),
-                    )
-                else:
-                    raise
-            text = res.choices[0].message.content or ""
+            },
+        }
+        if effort:
+            request["reasoning_effort"] = effort
+        try:
+            res = openai_call_with_retry(
+                "Payee suggestion chat",
+                lambda: client.chat.completions.create(
+                    extra_headers=go_headers, **request
+                ),
+            )
         except (
             OpenAIError,
             OSError,
             ValueError,
             TypeError,
             RuntimeError,
-            AttributeError,
-            KeyError,
-            IndexError,
-        ) as chat_error:
-            _log(
-                f"Payee suggestion chat failed, trying responses: {chat_error}"
-            )
-            response_request = {
-                "model": model_id,
-                "instructions": system_text,
-                "input": prompt,
-                "text": {
-                    "format": {
-                        "type": "json_schema",
-                        "name": "payee_matches",
-                        "strict": True,
-                        "schema": PAYEE_MATCHES_SCHEMA,
-                    },
-                },
-            }
-            if effort:
-                response_request["reasoning"] = {"effort": effort}
-            try:
-                response = openai_call_with_retry(
-                    "Payee suggestion responses",
-                    lambda: client.responses.create(
-                        extra_headers=go_headers, **response_request
+        ) as error:
+            if not effort:
+                raise
+            if "reasoning_effort" in request:
+                _log(f"Payee suggestion retry without effort: {error}")
+                del request["reasoning_effort"]
+                res = openai_call_with_retry(
+                    "Payee suggestion chat without effort",
+                    lambda: client.chat.completions.create(
+                        extra_headers=go_headers, **request
                     ),
                 )
-            except (
-                OpenAIError,
-                OSError,
-                ValueError,
-                TypeError,
-                RuntimeError,
-            ) as error:
-                if not effort:
-                    raise
-                if "reasoning" in response_request:
-                    _log(f"Payee suggestion retry without effort: {error}")
-                    del response_request["reasoning"]
-                    response = openai_call_with_retry(
-                        "Payee suggestion responses without effort",
-                        lambda: client.responses.create(
-                            extra_headers=go_headers, **response_request
-                        ),
-                    )
-                else:
-                    raise
-            text = response.output_text or ""
+            else:
+                raise
+        text = res.choices[0].message.content or ""
     except (
         OpenAIError,
         OSError,
