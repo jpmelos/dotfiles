@@ -1,5 +1,5 @@
 ---
-description: Implement a task in a new worktree. Usage: task [-- additional instructions]
+description: Implement a task in a new worktree. Usage: task or task description [-- additional instructions]
 ---
 
 Start a new agent in a new worktree. The new agent implements the task at the
@@ -23,8 +23,10 @@ The task can be any of these items:
 - An item in an issue tracker.
 - A path to a file that describes a task.
 - Any other reference that describes a task.
+- A description of a task written directly in the arguments.
 
-Read the task at its source. Do not guess its content.
+Read the task at its source. Do not guess its content. When the task is a
+description written directly in the arguments, the arguments are the source.
 
 ## 2. Decide what the new agent needs
 
@@ -36,6 +38,11 @@ canonical reference. Example prompts:
 
 - `Implement COMMS-2718.`
 - `Implement https://github.com/org/repo/issues/123.`
+
+When the user writes the task description directly in the arguments, put the
+description in the prompt. Keep the words of the user. Example prompt:
+
+- `Implement this task: <description text>.`
 
 If the task is incomplete, let the new agent do all the research, ask the
 questions, etc. Do not put the steps of the work in the prompt. The new agent
@@ -84,10 +91,10 @@ Follow these rules:
 Report the worktree path, the tmux window name, and the branch name. Report the
 base ref when you used one. Report the prompt that you passed to the new agent.
 
-This message ends with the task. A `--` separator can come after the task. If
-the separator is there, the text after it gives additional instructions from
-the user.
+This message ends with the task or the task description. A `--` separator can
+come after it. If the separator is there, the text after it gives additional
+instructions from the user.
 
-Task (additional instructions after `--`):
+Task or task description (additional instructions after `--`):
 
 $ARGUMENTS
