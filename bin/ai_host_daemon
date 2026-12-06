@@ -1,0 +1,1742 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+
+# vim: ft=python
+
+# / Run the host tasks that agents write to the task folder.
+# /
+# / Usage: ai_host_daemon <subcommand>
+# /
+# / Subcommands:
+# /   start               Start the daemon in a new session, with its output
+# /                       in the log, and return when it is ready. A running
+# /                       daemon is not an error.
+# /   serve               Run the daemon in this process. `start` gives it a
+# /                       descriptor for the readiness message.
+# /   run-task <id>       Run one claimed task. Only the daemon starts it.
+# /
+# / The task folder is `/tmp/ai-host-tasks-<user>`. It holds one JSON file
+# / per submitted task, named after the task ID. The daemon claims a task by
+# / renaming its file, runs its command on the host, and writes the result
+# / next to it.
+# /
+# / A task JSON object holds these fields:
+# /   version             Must be `1`.
+# /   working_directory   The folder where the command starts.
+# /   command             A non-empty list: a command identifier from the
+# /                       allowlist, then the arguments of the program.
+# /   timeout_seconds     Optional. An integer from 1 to 86400. The default
+# /                       is 300.
+# /   requested_by        The name of the container that asked for the task.
+# /
+# / Files:
+# /   ~/.local/state/ai-host-daemon/daemon.lock
+# /                       The single-instance lock.
+# /   ~/.local/state/ai-host-daemon/daemon.log
+# /                       Claims, refusals, runner starts, and errors.
+# /   ~/devel/dotfiles/.config/ai-host-daemon/allowed-commands
+# /                       The allowlist. The daemon reads it again at every
+# /                       claim, and the runner reads it at start. Each line
+# /                       is `<identifier> = <path>`. A `~/` at the start of
+# /                       the path means the home folder, and a line that
+# /                       starts with `#` is a comment. A task runs the path
+# /                       that its identifier names.
+# /   /tmp/ai-host-tasks-<user>/<id>.json
+# /                       A submitted task.
+# /   /tmp/ai-host-tasks-<user>/<id>.claimed.json
+# /                       A claimed task, with `claimed_at` added.
+# /   /tmp/ai-host-tasks-<user>/<id>__output.txt
+# /                       Everything that the task prints, up to 100 MB.
+# /   /tmp/ai-host-tasks-<user>/<id>__heartbeat
+# /                       A number that grows every 2 seconds.
+# /   /tmp/ai-host-tasks-<user>/<id>__result.json
+# /                       The final status of the task. The status is one
+# /                       of `completed`, `refused`, `failed_to_start`,
+# /                       `timed_out`, `interrupted`, or `output_limit`.
+# /
+# / A task ID is exactly 32 lowercase hexadecimal characters. The daemon
+# / ignores every other name in the task folder.
+
+import datetime
+import errno
+import fcntl
+import json
+import os
+import pty
+import pwd
+import re
+import select
+import shlex
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import termios
+import time
+from dataclasses import dataclass
+
+# The absolute path of this script, which `start` and `serve` give to the
+# runner.
+SCRIPT_PATH = os.path.realpath(os.path.abspath(__file__))
+# Prefix of the task folder, which the user name follows.
+TASK_DIR_PREFIX = "/tmp/ai-host-tasks-"
+# Name of the state folder below `~/.local/state`.
+STATE_DIR_NAME = "ai-host-daemon"
+# Parts of the allowlist path below the home folder. The dotfiles repository
+# holds every user configuration file.
+ALLOWLIST_RELATIVE_PATH = (
+    "devel",
+    "dotfiles",
+    ".config",
+    "ai-host-daemon",
+    "allowed-commands",
+)
+# The task ID is the whole name of a submitted task, before the suffix.
+TASK_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
+TASK_SUFFIX = ".json"
+CLAIMED_SUFFIX = ".claimed.json"
+OUTPUT_SUFFIX = "__output.txt"
+HEARTBEAT_SUFFIX = "__heartbeat"
+RESULT_SUFFIX = "__result.json"
+# A submitted task is larger than any valid task when it passes this size.
+MAX_TASK_BYTES = 1024 * 1024
+MAX_ALLOWLIST_BYTES = 1024 * 1024
+# The command must fit in the kernel argument limit with room for the
+# environment.
+MAX_COMMAND_BYTES = 256 * 1024
+# The runner stops a task when its output passes this size.
+MAX_OUTPUT_BYTES = 100 * 1024 * 1024
+DEFAULT_TIMEOUT_SECONDS = 300
+MIN_TIMEOUT_SECONDS = 1
+MAX_TIMEOUT_SECONDS = 86400
+HEARTBEAT_INTERVAL_SECONDS = 2
+KILL_DELAY_SECONDS = 10
+CLEANUP_INTERVAL_SECONDS = 60 * 60
+MAX_TASK_AGE_SECONDS = 7 * 24 * 60 * 60
+PTY_ROWS = 50
+PTY_COLUMNS = 200
+LOOP_INTERVAL_SECONDS = 1
+READ_POLL_SECONDS = 0.2
+READ_CHUNK_BYTES = 65536
+PRIVATE_DIRECTORY_MODE = 0o700
+PRIVATE_FILE_MODE = 0o600
+OUTPUT_LIMIT_MESSAGE = (
+    "the task output passed "
+    f"{MAX_OUTPUT_BYTES // (1024 * 1024)} MB"
+)
+READY_TIMEOUT_SECONDS = 10
+# Python ignores these signals at startup, and `execve` keeps ignored
+# signals ignored. The task must get the default actions.
+IGNORED_SIGNALS = tuple(
+    getattr(signal, name)
+    for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ")
+    if hasattr(signal, name)
+)
+
+
+class TaskRefused(Exception):
+    # A submitted task that the daemon will not run.
+    pass
+
+
+class TaskStartFailure(Exception):
+    # A claimed task that the runner cannot start.
+    pass
+
+
+@dataclass
+class User:
+    name: str
+    uid: int
+    gid: int
+    home: str
+    shell: str
+
+
+@dataclass
+class Paths:
+    task_dir: str
+    state_dir: str
+    lock_path: str
+    log_path: str
+    allowlist_path: str
+
+
+# -----------------------------------------------------------------------------
+# Entry point.
+# -----------------------------------------------------------------------------
+
+
+def main(argv):
+    if not argv or argv[0] in ("--help", "-h"):
+        show_help()
+        return 0
+
+    subcommand = argv[0]
+    if subcommand not in ("start", "serve", "run-task"):
+        die(f"unknown subcommand: {subcommand}")
+
+    ready_fd = None
+    if subcommand == "serve":
+        if len(argv) == 3 and argv[1] == "--ready-fd":
+            try:
+                ready_fd = int(argv[2])
+            except ValueError:
+                die("--ready-fd needs an integer")
+        elif len(argv) != 1:
+            die("serve takes no arguments or --ready-fd <descriptor>")
+    else:
+        expected_arguments = 2 if subcommand == "run-task" else 1
+        if len(argv) != expected_arguments:
+            die(
+                f"{subcommand} takes "
+                f"{expected_arguments - 1} arguments"
+            )
+
+    user = resolve_user()
+    paths = resolve_paths(user)
+    if subcommand == "start":
+        return cmd_start(paths)
+    if subcommand == "serve":
+        return cmd_serve(paths, user, ready_fd)
+    return cmd_run_task(paths, user, argv[1])
+
+
+def show_help():
+    for line in read_text(SCRIPT_PATH).splitlines():
+        if line == "# /":
+            # A bare `# /` marks a blank line in the help text.
+            print()
+            continue
+
+        if line.startswith("# / "):
+            print(line[4:])
+
+
+def die(message):
+    # Prints `message` with the `Error: ` prefix to standard error, and then
+    # exits with status 1.
+    print(f"Error: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def resolve_user():
+    try:
+        entry = pwd.getpwuid(os.getuid())
+    except KeyError:
+        die(f"user ID {os.getuid()} has no entry in the password database")
+    if not entry.pw_dir:
+        die(f"user {entry.pw_name} has no home folder")
+    if not entry.pw_shell:
+        die(f"user {entry.pw_name} has no login shell")
+    return User(
+        name=entry.pw_name,
+        uid=entry.pw_uid,
+        gid=entry.pw_gid,
+        home=entry.pw_dir,
+        shell=entry.pw_shell,
+    )
+
+
+def resolve_paths(user):
+    state_dir = os.path.join(
+        user.home, ".local", "state", STATE_DIR_NAME
+    )
+    return Paths(
+        task_dir=f"{TASK_DIR_PREFIX}{user.name}",
+        state_dir=state_dir,
+        lock_path=os.path.join(state_dir, "daemon.lock"),
+        log_path=os.path.join(state_dir, "daemon.log"),
+        allowlist_path=os.path.join(
+            user.home, *ALLOWLIST_RELATIVE_PATH
+        ),
+    )
+
+
+# -----------------------------------------------------------------------------
+# File helpers.
+# -----------------------------------------------------------------------------
+
+
+def timestamp():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def read_text(path):
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
+def write_all(descriptor, data):
+    offset = 0
+    while offset < len(data):
+        offset += os.write(descriptor, data[offset:])
+
+
+def escape_log_text(text):
+    # Keeps one log event on one line and makes every character encodable.
+    pieces = []
+    for character in text:
+        if character == "\n":
+            pieces.append("\\n")
+        elif character == "\r":
+            pieces.append("\\r")
+        elif character == "\t":
+            pieces.append("\\t")
+        elif ord(character) < 0x20 or ord(character) == 0x7f:
+            pieces.append(f"\\x{ord(character):02x}")
+        else:
+            pieces.append(character)
+    return "".join(pieces)
+
+
+def write_log(log_fd, message):
+    # A line in the daemon log, with the time and the process that wrote it.
+    # A log that cannot be written must not stop the daemon.
+    line = (
+        f"{timestamp()} [{os.getpid()}] "
+        f"{escape_log_text(message)}\n"
+    )
+    try:
+        write_all(log_fd, line.encode("utf-8", "backslashreplace"))
+    except OSError:
+        pass
+
+
+def open_log(path):
+    # The log is private to the user, and a link at its name is an error.
+    return os.open(
+        path,
+        os.O_WRONLY
+        | os.O_APPEND
+        | os.O_CREAT
+        | os.O_NOFOLLOW,
+        PRIVATE_FILE_MODE,
+    )
+
+
+def prepare_private_directory(path, log_fd=None):
+    # Creates `path` with mode 700 when it is missing. Opens it with
+    # `O_NOFOLLOW` and uses the descriptor for the ownership and mode checks,
+    # so a swap of the path cannot redirect them. Refuses a link, a file of
+    # another user, or a folder that the user cannot write to. `log_fd`
+    # receives the warning about a folder that other users could write to.
+    try:
+        os.makedirs(path, mode=PRIVATE_DIRECTORY_MODE, exist_ok=True)
+    except OSError as error:
+        raise RuntimeError(f"cannot create {path}: {error}") from error
+    try:
+        descriptor = os.open(
+            path,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+        )
+    except OSError as error:
+        raise RuntimeError(f"cannot open {path}: {error}") from error
+    try:
+        info = os.fstat(descriptor)
+        if info.st_uid != os.getuid():
+            raise RuntimeError(
+                f"{path} is owned by user ID {info.st_uid}, not by you. "
+                "Ask that user or an administrator to remove it"
+            )
+        if stat.S_IMODE(info.st_mode) & 0o022:
+            warning = (
+                f"{path} was writable by other users, setting its mode to "
+                f"{PRIVATE_DIRECTORY_MODE:o}. Check its contents"
+            )
+            if log_fd is None:
+                print(f"Warning: {warning}", file=sys.stderr)
+            else:
+                write_log(log_fd, f"Warning: {warning}")
+        if stat.S_IMODE(info.st_mode) != PRIVATE_DIRECTORY_MODE:
+            os.fchmod(descriptor, PRIVATE_DIRECTORY_MODE)
+    finally:
+        os.close(descriptor)
+    if not os.access(path, os.W_OK | os.X_OK):
+        raise RuntimeError(f"{path} is not writable")
+
+
+def open_task_directory(path):
+    # Opens the task folder with `O_NOFOLLOW`. A process that replaces the
+    # path after this call cannot redirect the operations that use the
+    # descriptor. The mode check runs on the descriptor, so a later swap
+    # cannot leave a folder that other users can write to.
+    descriptor = os.open(
+        path,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+    )
+    try:
+        info = os.fstat(descriptor)
+        if info.st_uid != os.getuid():
+            raise RuntimeError(
+                f"{path} is owned by user ID {info.st_uid}, not by you"
+            )
+        if stat.S_IMODE(info.st_mode) != PRIVATE_DIRECTORY_MODE:
+            os.fchmod(descriptor, PRIVATE_DIRECTORY_MODE)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def read_regular_file(path, max_bytes, dir_fd=None):
+    # Reads at most `max_bytes` from a regular file, without following a link
+    # and without blocking on a special file. Raises `OSError` for anything
+    # else, including a missing file.
+    descriptor = os.open(
+        path,
+        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+        dir_fd=dir_fd,
+    )
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"{path} is not a regular file")
+        if info.st_uid != os.getuid():
+            raise OSError(
+                f"{path} is owned by user ID {info.st_uid}, not by you"
+            )
+        chunks = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(descriptor, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        if len(data) > max_bytes:
+            raise OSError(f"{path} is larger than {max_bytes} bytes")
+        return data
+    finally:
+        os.close(descriptor)
+
+
+def write_atomic(
+    path, data, mode=PRIVATE_FILE_MODE, dir_fd=None, sync=True
+):
+    # Writes `data` through a temporary name and a rename, so that a reader
+    # never sees half a file. The temporary name is removed first, so that a
+    # link at it cannot redirect the write. `path` is a name in `dir_fd` when
+    # the caller passes a folder descriptor. With `sync`, the file reaches the
+    # disk before the rename.
+    temporary_name = f".{os.path.basename(path)}.tmp"
+    if dir_fd is None:
+        temporary_name = os.path.join(
+            os.path.dirname(path), temporary_name
+        )
+    try:
+        os.unlink(temporary_name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        pass
+    descriptor = os.open(
+        temporary_name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        mode,
+        dir_fd=dir_fd,
+    )
+    try:
+        write_all(descriptor, data)
+        if sync:
+            os.fsync(descriptor)
+    except BaseException:
+        os.close(descriptor)
+        try:
+            os.unlink(temporary_name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+        raise
+    os.close(descriptor)
+    os.replace(
+        temporary_name,
+        path,
+        src_dir_fd=dir_fd,
+        dst_dir_fd=dir_fd,
+    )
+
+
+def create_exclusive_file(path, dir_fd=None):
+    # Deletes whatever is at `path`, then creates a new file that the caller
+    # holds open. A "check, then write" order leaves a window where a link
+    # could redirect the write.
+    try:
+        os.unlink(path, dir_fd=dir_fd)
+    except FileNotFoundError:
+        pass
+    return os.open(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        PRIVATE_FILE_MODE,
+        dir_fd=dir_fd,
+    )
+
+
+def task_file_name(task_id, suffix):
+    return task_id + suffix
+
+
+def task_file_path(task_dir, task_id, suffix):
+    return os.path.join(task_dir, task_file_name(task_id, suffix))
+
+
+def encode_json(value):
+    return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
+
+
+def write_result(task_dir_fd, task_id, result):
+    name = task_file_name(task_id, RESULT_SUFFIX)
+    write_atomic(name, encode_json(result), dir_fd=task_dir_fd)
+
+
+# -----------------------------------------------------------------------------
+# Allowlist.
+# -----------------------------------------------------------------------------
+
+
+def expand_home(path, home):
+    if path == "~":
+        return home
+    if path.startswith("~/"):
+        return os.path.join(home, path[2:])
+    return path
+
+
+def load_allowlist(path, user):
+    # Returns the identifier-to-path map and a list of problems in the file.
+    # A missing or unreadable file gives an empty map, because no command is
+    # allowed until the file exists.
+    try:
+        data = read_regular_file(path, MAX_ALLOWLIST_BYTES)
+        text = data.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        return {}, [f"cannot read {path}: {error}"]
+
+    allowlist = {}
+    problems = []
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        identifier, separator, target = line.partition("=")
+        identifier = identifier.strip()
+        target = target.strip()
+        if not separator or not identifier or not target:
+            problems.append(
+                f"line {number} is not `<identifier> = <path>`"
+            )
+            continue
+        if any(character.isspace() for character in identifier):
+            problems.append(
+                f"line {number} has a space in its command identifier"
+            )
+            continue
+        target = expand_home(target, user.home)
+        if not os.path.isabs(target):
+            problems.append(
+                f"line {number} has a path that is not absolute"
+            )
+            continue
+        allowlist[identifier] = target
+    return allowlist, problems
+
+
+# -----------------------------------------------------------------------------
+# Daemon.
+# -----------------------------------------------------------------------------
+
+
+def cmd_start(paths):
+    try:
+        prepare_private_directory(paths.state_dir)
+    except (OSError, RuntimeError) as error:
+        die(str(error))
+    try:
+        log_fd = open_log(paths.log_path)
+    except OSError as error:
+        die(f"cannot open {paths.log_path}: {error}")
+
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid != 0:
+        os.close(write_fd)
+        message = read_ready_message(read_fd, pid)
+        os.close(read_fd)
+        os.close(log_fd)
+        return report_ready(message)
+
+    try:
+        os.close(read_fd)
+        os.setsid()
+        null_fd = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(null_fd, 0)
+        os.dup2(log_fd, 1)
+        os.dup2(log_fd, 2)
+        os.set_inheritable(write_fd, True)
+        if null_fd > 2:
+            os.close(null_fd)
+        if log_fd > 2:
+            os.close(log_fd)
+        os.execv(
+            sys.executable,
+            [
+                sys.executable,
+                SCRIPT_PATH,
+                "serve",
+                "--ready-fd",
+                str(write_fd),
+            ],
+        )
+    except BaseException as error:
+        # The parent waits for the readiness message. The error goes to the
+        # log, and the closed descriptor tells the parent that the child
+        # stopped.
+        try:
+            line = f"Error: cannot start the daemon: {error}\n"
+            os.write(2, line.encode())
+        except OSError:
+            pass
+    os._exit(1)
+
+
+def read_ready_message(read_fd, child_pid):
+    ready, _, _ = select.select(
+        [read_fd], [], [], READY_TIMEOUT_SECONDS
+    )
+    if not ready:
+        try:
+            os.kill(child_pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        return "error: the daemon did not become ready"
+    chunks = []
+    while True:
+        chunk = os.read(read_fd, 4096)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks).decode("utf-8", "replace").strip()
+
+
+def report_ready(message):
+    if message in ("ok", "another daemon"):
+        return 0
+    if message.startswith("error: "):
+        print(f"Error: {message[7:]}", file=sys.stderr)
+        return 1
+    print(
+        "Error: the daemon exited before it was ready",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def notify_ready(descriptor, message):
+    if descriptor is None:
+        return
+    try:
+        write_all(descriptor, f"{message}\n".encode())
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+
+
+def acquire_lock(path):
+    # Takes the single-instance lock without waiting. Returns the descriptor,
+    # or None when another daemon holds the lock.
+    descriptor = os.open(
+        path,
+        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+        PRIVATE_FILE_MODE,
+    )
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(descriptor)
+        return None
+    except BaseException:
+        os.close(descriptor)
+        raise
+    # Runners and tasks must not keep the lock after the daemon dies.
+    os.set_inheritable(descriptor, False)
+    return descriptor
+
+
+def unclaimed_task_ids(task_dir_fd):
+    try:
+        names = os.listdir(task_dir_fd)
+    except OSError:
+        return []
+    task_ids = []
+    for name in names:
+        if not name.endswith(TASK_SUFFIX):
+            continue
+        task_id = name[: -len(TASK_SUFFIX)]
+        if TASK_ID_PATTERN.fullmatch(task_id):
+            task_ids.append(task_id)
+    return sorted(task_ids)
+
+
+def read_task_json(task_dir_fd, name, path, log_fd):
+    try:
+        data = read_regular_file(
+            name, MAX_TASK_BYTES, dir_fd=task_dir_fd
+        )
+        task = json.loads(data)
+    except (OSError, ValueError, RecursionError) as error:
+        write_log(log_fd, f"cannot read {path}: {error}")
+        return None
+    if not isinstance(task, dict):
+        write_log(log_fd, f"{path} is not a JSON object")
+        return None
+    return task
+
+
+def cmd_serve(paths, user, ready_fd):
+    try:
+        prepare_private_directory(paths.state_dir)
+    except (OSError, RuntimeError) as error:
+        die(str(error))
+    try:
+        log_fd = open_log(paths.log_path)
+    except OSError as error:
+        die(f"cannot open {paths.log_path}: {error}")
+
+    try:
+        lock_fd = acquire_lock(paths.lock_path)
+    except OSError as error:
+        write_log(log_fd, f"Error: cannot take the lock: {error}")
+        notify_ready(ready_fd, f"error: cannot take the lock: {error}")
+        return 1
+    if lock_fd is None:
+        write_log(log_fd, "another daemon holds the lock; exiting")
+        notify_ready(ready_fd, "another daemon")
+        return 0
+
+    try:
+        prepare_private_directory(paths.task_dir, log_fd)
+        task_dir_fd = open_task_directory(paths.task_dir)
+    except (OSError, RuntimeError) as error:
+        write_log(log_fd, f"Error: {error}")
+        notify_ready(ready_fd, f"error: {error}")
+        os.close(lock_fd)
+        return 1
+
+    stop_requested = False
+
+    def request_stop(signal_number, frame):
+        nonlocal stop_requested
+        stop_requested = True
+
+    for signal_number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signal_number, request_stop)
+
+    # A task that is already here when the daemon starts never had a daemon
+    # to run it. Take the list before readiness, so a task that arrives after
+    # `start` returns is not interrupted.
+    startup_task_ids = unclaimed_task_ids(task_dir_fd)
+    write_log(log_fd, f"daemon started for user {user.name}")
+    notify_ready(ready_fd, "ok")
+    interrupt_waiting_tasks(startup_task_ids, paths, task_dir_fd, log_fd)
+    next_cleanup = time.monotonic() + CLEANUP_INTERVAL_SECONDS
+
+    while not stop_requested:
+        reap_runners(log_fd)
+        for task_id in unclaimed_task_ids(task_dir_fd):
+            # A stop request lets the claim in progress finish, then ends
+            # the loop before the next task.
+            if stop_requested:
+                break
+            try:
+                claim_task(task_id, paths, user, log_fd, task_dir_fd)
+            except Exception as error:
+                # A broken task must not kill the daemon.
+                write_log(
+                    log_fd,
+                    f"error while claiming task {task_id}: {error!r}",
+                )
+        now = time.monotonic()
+        if now >= next_cleanup:
+            try:
+                cleanup_tasks(
+                    task_dir_fd, paths.task_dir, time.time(), log_fd
+                )
+            except Exception as error:
+                # A broken file must not kill the daemon.
+                write_log(log_fd, f"cleanup failed: {error!r}")
+            next_cleanup = now + CLEANUP_INTERVAL_SECONDS
+        time.sleep(LOOP_INTERVAL_SECONDS)
+
+    write_log(log_fd, "daemon stopped")
+    os.close(task_dir_fd)
+    return 0
+
+
+def interrupt_waiting_tasks(task_ids, paths, task_dir_fd, log_fd):
+    # A task that waits for a daemon at startup never ran. The daemon claims
+    # each ID in `task_ids`, so that the next start does not run it, and
+    # records that fact.
+    for task_id in task_ids:
+        try:
+            unclaimed_name = task_file_name(task_id, TASK_SUFFIX)
+            claimed_name = task_file_name(task_id, CLAIMED_SUFFIX)
+            claimed_path = task_file_path(
+                paths.task_dir, task_id, CLAIMED_SUFFIX
+            )
+            try:
+                os.rename(
+                    unclaimed_name,
+                    claimed_name,
+                    src_dir_fd=task_dir_fd,
+                    dst_dir_fd=task_dir_fd,
+                )
+            except OSError as error:
+                write_log(
+                    log_fd,
+                    f"cannot claim task {task_id} at startup: {error}",
+                )
+                continue
+            task = read_task_json(
+                task_dir_fd, claimed_name, claimed_path, log_fd
+            )
+            if task is not None:
+                task["claimed_at"] = timestamp()
+                try:
+                    write_atomic(
+                        claimed_name,
+                        encode_json(task),
+                        dir_fd=task_dir_fd,
+                    )
+                except Exception as error:
+                    write_log(
+                        log_fd,
+                        f"cannot record the claim of task {task_id}: "
+                        f"{error}",
+                    )
+            try:
+                write_result(
+                    task_dir_fd,
+                    task_id,
+                    {
+                        "status": "interrupted",
+                        "message": (
+                            "submitted while no daemon was running"
+                        ),
+                        "ended_at": timestamp(),
+                    },
+                )
+            except Exception as error:
+                write_log(
+                    log_fd,
+                    f"cannot write the result of task {task_id}: {error}",
+                )
+                continue
+            write_log(
+                log_fd, f"task {task_id} interrupted at startup"
+            )
+        except Exception as error:
+            # A broken task must not stop the other startup tasks.
+            write_log(
+                log_fd,
+                f"error while interrupting task {task_id}: {error!r}",
+            )
+
+
+def reap_runners(log_fd):
+    # Waits for every finished runner, so that no zombie process stays.
+    while True:
+        try:
+            pid, status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid == 0:
+            return
+        if os.WIFEXITED(status):
+            write_log(
+                log_fd,
+                f"runner {pid} exited with status "
+                f"{os.WEXITSTATUS(status)}",
+            )
+        elif os.WIFSIGNALED(status):
+            write_log(
+                log_fd,
+                f"runner {pid} ended by signal {os.WTERMSIG(status)}",
+            )
+
+
+def claim_task(task_id, paths, user, log_fd, task_dir_fd):
+    unclaimed_name = task_file_name(task_id, TASK_SUFFIX)
+    claimed_name = task_file_name(task_id, CLAIMED_SUFFIX)
+    claimed_path = task_file_path(
+        paths.task_dir, task_id, CLAIMED_SUFFIX
+    )
+    try:
+        os.rename(
+            unclaimed_name,
+            claimed_name,
+            src_dir_fd=task_dir_fd,
+            dst_dir_fd=task_dir_fd,
+        )
+    except OSError:
+        # Another daemon, or a container, moved the file first.
+        return
+
+    task = read_task_json(
+        task_dir_fd, claimed_name, claimed_path, log_fd
+    )
+    if task is None:
+        try:
+            write_result(
+                task_dir_fd,
+                task_id,
+                {
+                    "status": "refused",
+                    "message": (
+                        "the task file is not a valid JSON object"
+                    ),
+                    "ended_at": timestamp(),
+                },
+            )
+        except Exception as error:
+            write_log(
+                log_fd,
+                f"cannot write the result of task {task_id}: {error}",
+            )
+        return
+
+    claimed_at = timestamp()
+    allowlist, problems = load_allowlist(paths.allowlist_path, user)
+    for problem in problems:
+        write_log(log_fd, f"allowlist: {problem}")
+    try:
+        command = check_task(task, allowlist)
+    except TaskRefused as error:
+        refusal = str(error)
+    except Exception as error:
+        # A malformed task must still give the caller a result, also when the
+        # check fails in a way that it does not name.
+        refusal = f"cannot check the task: {error!r}"
+    else:
+        refusal = None
+    if refusal is not None:
+        task["claimed_at"] = claimed_at
+        try:
+            write_atomic(
+                claimed_name,
+                encode_json(task),
+                dir_fd=task_dir_fd,
+            )
+        except Exception as write_error:
+            write_log(
+                log_fd,
+                f"cannot record the claim of task {task_id}: "
+                f"{write_error}",
+            )
+        try:
+            write_result(
+                task_dir_fd,
+                task_id,
+                {
+                    "status": "refused",
+                    "message": refusal,
+                    "ended_at": timestamp(),
+                },
+            )
+        except Exception as write_error:
+            write_log(
+                log_fd,
+                f"cannot write the result of task {task_id}: "
+                f"{write_error}",
+            )
+        write_log(log_fd, f"refused task {task_id}: {refusal}")
+        return
+
+    # The claim records the time. The runner resolves the identifier again,
+    # so a changed claimed file cannot name a program outside the allowlist.
+    task["claimed_at"] = claimed_at
+    try:
+        write_atomic(
+            claimed_name,
+            encode_json(task),
+            dir_fd=task_dir_fd,
+        )
+    except Exception as error:
+        write_log(
+            log_fd,
+            f"cannot record the claim of task {task_id}: {error}",
+        )
+        try:
+            write_result(
+                task_dir_fd,
+                task_id,
+                {
+                    "status": "failed_to_start",
+                    "message": f"cannot record the claim: {error}",
+                    "ended_at": timestamp(),
+                },
+            )
+        except Exception as write_error:
+            write_log(
+                log_fd,
+                f"cannot write the result of task {task_id}: "
+                f"{write_error}",
+            )
+        return
+
+    requested_by = task.get("requested_by")
+    if not isinstance(requested_by, str) or not requested_by:
+        requested_by = "<unknown>"
+    try:
+        start_runner(task_id, log_fd, task_dir_fd)
+    except OSError as error:
+        write_log(
+            log_fd,
+            f"cannot start the runner of task {task_id}: {error}",
+        )
+        try:
+            write_result(
+                task_dir_fd,
+                task_id,
+                {
+                    "status": "failed_to_start",
+                    "message": f"cannot start the runner: {error}",
+                    "ended_at": timestamp(),
+                },
+            )
+        except Exception as write_error:
+            write_log(
+                log_fd,
+                f"cannot write the result of task {task_id}: "
+                f"{write_error}",
+            )
+        return
+    write_log(
+        log_fd,
+        f"started task {task_id} from {requested_by}: "
+        f"{shlex.join(command)}",
+    )
+
+
+def check_command(command):
+    # Raises `TaskRefused` for a command that the runner cannot execute.
+    if (
+        not isinstance(command, list)
+        or not command
+        or not all(isinstance(word, str) for word in command)
+    ):
+        raise TaskRefused(
+            "command is not a non-empty list of strings"
+        )
+    if any("\x00" in word for word in command):
+        raise TaskRefused("command contains a NUL byte")
+    try:
+        size = sum(
+            len(word.encode("utf-8", "surrogateescape"))
+            for word in command
+        )
+    except UnicodeError as error:
+        raise TaskRefused(
+            f"command has a word that is not valid text: {error}"
+        ) from error
+    if size > MAX_COMMAND_BYTES:
+        raise TaskRefused(
+            "command arguments are larger than "
+            f"{MAX_COMMAND_BYTES} bytes"
+        )
+
+
+def check_task(task, allowlist):
+    # Returns the resolved command of a valid task. Raises `TaskRefused` for
+    # every invalid task.
+    version = task.get("version")
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version != 1
+    ):
+        raise TaskRefused(f"version is {version!r}, expected 1")
+
+    command = task.get("command")
+    check_command(command)
+
+    resolved_command = resolve_command(command, allowlist)
+
+    working_directory = task.get("working_directory")
+    if not isinstance(working_directory, str) or not working_directory:
+        raise TaskRefused("working_directory is not a string")
+    if not os.path.isabs(working_directory):
+        raise TaskRefused("working_directory is not an absolute path")
+    working_directory = os.path.abspath(working_directory)
+    if not os.path.isdir(working_directory):
+        raise TaskRefused(
+            f"working directory {working_directory} does not exist"
+        )
+
+    timeout = task.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
+    if isinstance(timeout, bool) or not isinstance(timeout, int):
+        raise TaskRefused("timeout_seconds is not an integer")
+    if not MIN_TIMEOUT_SECONDS <= timeout <= MAX_TIMEOUT_SECONDS:
+        raise TaskRefused(
+            "timeout_seconds is not between "
+            f"{MIN_TIMEOUT_SECONDS} and {MAX_TIMEOUT_SECONDS}"
+        )
+
+    return resolved_command
+
+
+def resolve_command(command, allowlist):
+    # Returns the path of the program that the identifier names, then the
+    # arguments of the command.
+    identifier = command[0]
+    target = allowlist.get(identifier)
+    if target is None:
+        raise TaskRefused(
+            f"command identifier {identifier!r} is not in the allowlist"
+        )
+    return [target, *command[1:]]
+
+
+def start_runner(task_id, log_fd, task_dir_fd):
+    pid = os.fork()
+    if pid != 0:
+        return pid
+    try:
+        os.setsid()
+        null_fd = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(null_fd, 0)
+        os.dup2(log_fd, 1)
+        os.dup2(log_fd, 2)
+        if null_fd > 2:
+            os.close(null_fd)
+        if log_fd > 2:
+            os.close(log_fd)
+        os.execv(
+            sys.executable,
+            [sys.executable, SCRIPT_PATH, "run-task", task_id],
+        )
+    except BaseException as error:
+        try:
+            write_result(
+                task_dir_fd,
+                task_id,
+                {
+                    "status": "failed_to_start",
+                    "message": f"cannot start the runner: {error}",
+                    "ended_at": timestamp(),
+                },
+            )
+        except Exception:
+            pass
+        try:
+            line = f"Error: cannot start the runner: {error}\n"
+            os.write(2, line.encode("utf-8", "backslashreplace"))
+        except OSError:
+            pass
+    os._exit(1)
+
+
+def cleanup_tasks(task_dir_fd, task_dir, now, log_fd):
+    try:
+        names = os.listdir(task_dir_fd)
+    except OSError as error:
+        write_log(log_fd, f"cannot list {task_dir}: {error}")
+        return
+    for name in names:
+        try:
+            path = os.path.join(task_dir, name)
+            try:
+                info = os.lstat(name, dir_fd=task_dir_fd)
+            except OSError:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                continue
+            if name.endswith(CLAIMED_SUFFIX):
+                task_id = name[: -len(CLAIMED_SUFFIX)]
+                if TASK_ID_PATTERN.fullmatch(task_id):
+                    claimed_at = read_claimed_at(
+                        task_dir_fd, name, info.st_mtime
+                    )
+                    if now - claimed_at >= MAX_TASK_AGE_SECONDS:
+                        remove_task(
+                            task_dir_fd, task_dir, task_id, log_fd
+                        )
+                    continue
+            if now - info.st_mtime >= MAX_TASK_AGE_SECONDS:
+                try:
+                    os.unlink(name, dir_fd=task_dir_fd)
+                except OSError as error:
+                    write_log(
+                        log_fd, f"cannot remove {path}: {error}"
+                    )
+                    continue
+                write_log(log_fd, f"removed stray file {path}")
+        except Exception as error:
+            # A broken entry must not stop the rest of the cleanup.
+            write_log(
+                log_fd,
+                f"error while cleaning {name!r}: {error!r}",
+            )
+
+
+def read_claimed_at(task_dir_fd, name, fallback):
+    try:
+        data = read_regular_file(
+            name, MAX_TASK_BYTES, dir_fd=task_dir_fd
+        )
+        task = json.loads(data)
+        if isinstance(task, dict):
+            value = task.get("claimed_at")
+            if isinstance(value, str):
+                return datetime.datetime.fromisoformat(value).timestamp()
+    except (OSError, ValueError, RecursionError):
+        pass
+    return fallback
+
+
+def remove_task(task_dir_fd, task_dir, task_id, log_fd):
+    for suffix in (
+        TASK_SUFFIX,
+        CLAIMED_SUFFIX,
+        OUTPUT_SUFFIX,
+        HEARTBEAT_SUFFIX,
+        RESULT_SUFFIX,
+    ):
+        name = task_file_name(task_id, suffix)
+        path = task_file_path(task_dir, task_id, suffix)
+        try:
+            os.unlink(name, dir_fd=task_dir_fd)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            write_log(log_fd, f"cannot remove {path}: {error}")
+            continue
+        write_log(log_fd, f"removed {path}")
+
+
+# -----------------------------------------------------------------------------
+# Runner.
+# -----------------------------------------------------------------------------
+
+
+def cmd_run_task(paths, user, task_id):
+    if not TASK_ID_PATTERN.fullmatch(task_id):
+        die(f"{task_id!r} is not a task ID")
+
+    try:
+        prepare_private_directory(paths.task_dir)
+        task_dir_fd = open_task_directory(paths.task_dir)
+    except (OSError, RuntimeError) as error:
+        print(
+            f"Error: cannot open the task folder: {error}",
+            file=sys.stderr,
+        )
+        return 1
+
+    allowlist, problems = load_allowlist(paths.allowlist_path, user)
+    for problem in problems:
+        print(f"Allowlist: {problem}", file=sys.stderr)
+
+    claimed_name = task_file_name(task_id, CLAIMED_SUFFIX)
+    try:
+        data = read_regular_file(
+            claimed_name, MAX_TASK_BYTES, dir_fd=task_dir_fd
+        )
+        task = json.loads(data)
+        command, working_directory, timeout = check_claimed_task(
+            task, allowlist
+        )
+    except (OSError, ValueError, TaskRefused, RecursionError) as error:
+        return finish_task(
+            paths,
+            task_dir_fd,
+            task_id,
+            {
+                "status": "failed_to_start",
+                "message": str(error),
+                "ended_at": timestamp(),
+            },
+        )
+
+    output_name = task_file_name(task_id, OUTPUT_SUFFIX)
+    heartbeat_name = task_file_name(task_id, HEARTBEAT_SUFFIX)
+    try:
+        output_fd = create_exclusive_file(
+            output_name, dir_fd=task_dir_fd
+        )
+    except OSError as error:
+        return finish_task(
+            paths,
+            task_dir_fd,
+            task_id,
+            {
+                "status": "failed_to_start",
+                "message": f"cannot create the output file: {error}",
+                "ended_at": timestamp(),
+            },
+        )
+    try:
+        heartbeat_fd = create_exclusive_file(
+            heartbeat_name, dir_fd=task_dir_fd
+        )
+    except OSError as error:
+        os.close(output_fd)
+        return finish_task(
+            paths,
+            task_dir_fd,
+            task_id,
+            {
+                "status": "failed_to_start",
+                "message": (
+                    f"cannot create the heartbeat file: {error}"
+                ),
+                "ended_at": timestamp(),
+            },
+        )
+    write_all(heartbeat_fd, b"0\n")
+    os.close(heartbeat_fd)
+
+    try:
+        shell = check_login_shell(user)
+        environment = build_task_environment(user)
+        master_fd, slave_fd = pty.openpty()
+    except Exception as error:
+        os.close(output_fd)
+        return finish_task(
+            paths,
+            task_dir_fd,
+            task_id,
+            {
+                "status": "failed_to_start",
+                "message": str(error),
+                "ended_at": timestamp(),
+            },
+        )
+
+    try:
+        set_window_size(master_fd)
+        keep_output_newlines(slave_fd)
+    except (OSError, termios.error) as error:
+        os.close(output_fd)
+        os.close(master_fd)
+        os.close(slave_fd)
+        return finish_task(
+            paths,
+            task_dir_fd,
+            task_id,
+            {
+                "status": "failed_to_start",
+                "message": (
+                    f"cannot prepare the terminal: {error}"
+                ),
+                "ended_at": timestamp(),
+            },
+        )
+
+    started_at = timestamp()
+    deadline = time.monotonic() + timeout
+    try:
+        child_pid = os.fork()
+    except OSError as error:
+        os.close(output_fd)
+        os.close(master_fd)
+        os.close(slave_fd)
+        return finish_task(
+            paths,
+            task_dir_fd,
+            task_id,
+            {
+                "status": "failed_to_start",
+                "message": f"cannot fork: {error}",
+                "ended_at": timestamp(),
+            },
+        )
+    if child_pid == 0:
+        run_task_child(
+            master_fd,
+            slave_fd,
+            output_fd,
+            shell,
+            environment,
+            working_directory,
+            command,
+            user.home,
+        )
+
+    os.close(slave_fd)
+    try:
+        status, stop_reason = watch_task(
+            child_pid,
+            master_fd,
+            output_fd,
+            task_dir_fd,
+            heartbeat_name,
+            deadline,
+        )
+    except Exception as error:
+        # A task must always get a result, and it must not keep running.
+        try:
+            print(
+                f"Error: the runner stopped: {error}",
+                file=sys.stderr,
+            )
+        except Exception:
+            pass
+        signal_group(child_pid, signal.SIGKILL)
+        try:
+            os.waitpid(child_pid, 0)
+        except ChildProcessError:
+            pass
+        try:
+            os.close(output_fd)
+        except OSError:
+            pass
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+        return finish_task(
+            paths,
+            task_dir_fd,
+            task_id,
+            {
+                "status": "interrupted",
+                "message": (
+                    "the runner stopped before the task ended: "
+                    f"{error}"
+                ),
+                "started_at": started_at,
+                "ended_at": timestamp(),
+            },
+        )
+    os.close(output_fd)
+    result = build_result(
+        status, stop_reason, timeout, started_at
+    )
+    return finish_task(paths, task_dir_fd, task_id, result)
+
+
+def check_claimed_task(task, allowlist):
+    # A claimed task holds the identifier and its arguments. This resolves the
+    # identifier and checks the values that the runner needs.
+    if not isinstance(task, dict):
+        raise TaskRefused("the claimed task is not a JSON object")
+    command = task.get("command")
+    check_command(command)
+    resolved_command = resolve_command(command, allowlist)
+    working_directory = task.get("working_directory")
+    if (
+        not isinstance(working_directory, str)
+        or not working_directory
+    ):
+        raise TaskRefused("the working directory is not a string")
+    if not os.path.isabs(working_directory):
+        raise TaskRefused("the working directory is not an absolute path")
+    working_directory = os.path.abspath(working_directory)
+    if not os.path.isdir(working_directory):
+        raise TaskRefused("the working directory does not exist")
+    timeout = task.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, int)
+        or not MIN_TIMEOUT_SECONDS <= timeout <= MAX_TIMEOUT_SECONDS
+    ):
+        raise TaskRefused(
+            "the timeout is not between "
+            f"{MIN_TIMEOUT_SECONDS} and {MAX_TIMEOUT_SECONDS}"
+        )
+    return resolved_command, working_directory, timeout
+
+
+def finish_task(paths, task_dir_fd, task_id, result):
+    try:
+        write_result(task_dir_fd, task_id, result)
+        return 0
+    except OSError as error:
+        print(
+            f"Error: cannot write the result of task {task_id} "
+            f"in {paths.task_dir}: {error}",
+            file=sys.stderr,
+        )
+        return 1
+
+
+def check_login_shell(user):
+    shell = user.shell
+    if os.path.basename(shell) != "bash":
+        raise TaskStartFailure(
+            f"the login shell {shell} is not Bash"
+        )
+    if not os.path.isfile(shell) or not os.access(shell, os.X_OK):
+        raise TaskStartFailure(
+            f"the login shell {shell} is not an executable file"
+        )
+    return shell
+
+
+def build_task_environment(user):
+    environment = {
+        "HOME": user.home,
+        "USER": user.name,
+        "LOGNAME": user.name,
+        "SHELL": user.shell,
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        "TERM": "dumb",
+    }
+    for name in ("TMPDIR", "LANG"):
+        value = os.environ.get(name)
+        if value:
+            environment[name] = value
+    socket = read_ssh_auth_sock()
+    if socket:
+        environment["SSH_AUTH_SOCK"] = socket
+    return environment
+
+
+def read_ssh_auth_sock():
+    # The daemon starts from a login shell that may hold the forwarding
+    # socket of the user. `launchctl` keeps it when a terminal starts the
+    # daemon.
+    try:
+        completed = subprocess.run(
+            ["launchctl", "getenv", "SSH_AUTH_SOCK"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            encoding="utf-8",
+            errors="surrogateescape",
+            check=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    value = completed.stdout.strip()
+    return value or None
+
+
+def set_window_size(descriptor):
+    size = struct.pack("HHHH", PTY_ROWS, PTY_COLUMNS, 0, 0)
+    fcntl.ioctl(descriptor, termios.TIOCSWINSZ, size)
+
+
+def keep_output_newlines(descriptor):
+    # A terminal turns a newline into a carriage return and a newline by
+    # default. The output file must hold the bare newline, because the caller
+    # passes the text to an agent and a path or a version can end a line.
+    attributes = termios.tcgetattr(descriptor)
+    # Index 1 of the attribute list holds the output flags.
+    attributes[1] &= ~termios.ONLCR
+    termios.tcsetattr(descriptor, termios.TCSANOW, attributes)
+
+
+def run_task_child(
+    master_fd,
+    slave_fd,
+    output_fd,
+    shell,
+    environment,
+    working_directory,
+    command,
+    home,
+):
+    # Runs in the forked child. The task gets the slave side as its input,
+    # output, and controlling terminal, and leads its own session.
+    try:
+        os.close(output_fd)
+        os.close(master_fd)
+        os.setsid()
+        fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        os.dup2(slave_fd, 0)
+        os.dup2(slave_fd, 1)
+        os.dup2(slave_fd, 2)
+        if slave_fd > 2:
+            os.close(slave_fd)
+        os.chdir(home)
+        # `cd` is autoenv's function in the login shell, so the folder's
+        # enter hook runs before the command.
+        # A normal terminal starts the shell with the default signal actions.
+        for signal_number in IGNORED_SIGNALS:
+            signal.signal(signal_number, signal.SIG_DFL)
+        arguments = [
+            shell,
+            "--login",
+            "-c",
+            'cd -- "$1" && shift && exec "$@"',
+            "bash",
+            working_directory,
+            *command,
+        ]
+        os.execve(shell, arguments, environment)
+    except BaseException as error:
+        try:
+            line = f"Error: cannot start the task: {error}\n"
+            os.write(2, line.encode("utf-8", "backslashreplace"))
+        except OSError:
+            pass
+    os._exit(127)
+
+
+def watch_task(
+    child_pid,
+    master_fd,
+    output_fd,
+    task_dir_fd,
+    heartbeat_name,
+    deadline,
+):
+    # Copies the terminal output as it arrives, writes the heartbeat, stops
+    # the task at the timeout or the output limit, and returns the wait
+    # status and the reason that the task stopped.
+    stop_reason = None
+    kill_deadline = None
+    heartbeat_value = 0
+    last_heartbeat = time.monotonic()
+    status = None
+    master_open = True
+    output_bytes = 0
+
+    while True:
+        if status is None:
+            try:
+                pid, child_status = os.waitpid(
+                    child_pid, os.WNOHANG
+                )
+            except ChildProcessError:
+                pid, child_status = child_pid, 0
+            if pid == child_pid:
+                status = child_status
+
+        if status is not None:
+            if master_open:
+                output_bytes, truncated = drain_pty(
+                    master_fd, output_fd, output_bytes
+                )
+                if truncated and stop_reason is None:
+                    stop_reason = "output_limit"
+                os.close(master_fd)
+            return status, stop_reason
+
+        now = time.monotonic()
+        if stop_reason is None and now >= deadline:
+            stop_reason = "timed_out"
+            kill_deadline = now + KILL_DELAY_SECONDS
+            signal_group(child_pid, signal.SIGTERM)
+        elif kill_deadline is not None and now >= kill_deadline:
+            kill_deadline = None
+            signal_group(child_pid, signal.SIGKILL)
+
+        if now - last_heartbeat >= HEARTBEAT_INTERVAL_SECONDS:
+            heartbeat_value += 1
+            try:
+                write_atomic(
+                    heartbeat_name,
+                    f"{heartbeat_value}\n".encode(),
+                    dir_fd=task_dir_fd,
+                    sync=False,
+                )
+            except OSError:
+                pass
+            last_heartbeat = now
+
+        if master_open:
+            ready, _, _ = select.select(
+                [master_fd], [], [], READ_POLL_SECONDS
+            )
+            if ready:
+                chunk = read_pty(master_fd)
+                if chunk:
+                    output_bytes, truncated = write_output(
+                        output_fd, chunk, output_bytes
+                    )
+                    if truncated and stop_reason is None:
+                        stop_reason = "output_limit"
+                        kill_deadline = (
+                            now + KILL_DELAY_SECONDS
+                        )
+                        signal_group(
+                            child_pid, signal.SIGTERM
+                        )
+                else:
+                    master_open = False
+
+        if not master_open:
+            time.sleep(READ_POLL_SECONDS)
+
+
+def write_output(output_fd, chunk, written):
+    remaining = MAX_OUTPUT_BYTES - written
+    if remaining <= 0:
+        return written, bool(chunk)
+    piece = chunk[:remaining]
+    write_all(output_fd, piece)
+    return written + len(piece), len(piece) < len(chunk)
+
+
+def read_pty(master_fd):
+    try:
+        return os.read(master_fd, READ_CHUNK_BYTES)
+    except OSError as error:
+        if error.errno == errno.EIO:
+            return b""
+        raise
+
+
+def drain_pty(master_fd, output_fd, output_bytes):
+    truncated = False
+    while True:
+        ready, _, _ = select.select([master_fd], [], [], 0)
+        if not ready:
+            return output_bytes, truncated
+        try:
+            chunk = read_pty(master_fd)
+        except OSError:
+            return output_bytes, truncated
+        if not chunk:
+            return output_bytes, truncated
+        output_bytes, piece_truncated = write_output(
+            output_fd, chunk, output_bytes
+        )
+        if piece_truncated:
+            return output_bytes, True
+
+
+def signal_group(pid, signal_number):
+    try:
+        os.killpg(pid, signal_number)
+    except ProcessLookupError:
+        pass
+
+
+def build_result(status, stop_reason, timeout, started_at):
+    result = {"ended_at": timestamp()}
+    if stop_reason == "timed_out":
+        result["status"] = "timed_out"
+        result["message"] = (
+            f"the task did not finish within {timeout} seconds"
+        )
+        result["started_at"] = started_at
+        return result
+    if stop_reason == "output_limit":
+        result["status"] = "output_limit"
+        result["message"] = OUTPUT_LIMIT_MESSAGE
+        result["started_at"] = started_at
+        return result
+    result["status"] = "completed"
+    result["started_at"] = started_at
+    if os.WIFEXITED(status):
+        result["exit_code"] = os.WEXITSTATUS(status)
+    elif os.WIFSIGNALED(status):
+        result["signal"] = os.WTERMSIG(status)
+    return result
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        # The shell convention for a death by SIGINT is 128 + 2.
+        sys.exit(130)
