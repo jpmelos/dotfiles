@@ -310,6 +310,13 @@
 # /   runs that code as you. `--no-docker-socket` does not close this
 # /   path. Run an agent on a dotfiles repository only when you trust it.
 # /
+# /   The host task daemon runs its allowlisted programs on the Mac with
+# /   your credentials, outside of the container. The allowlist is a file
+# /   in the dotfiles repository, so a session in that repository can
+# /   change it. `--no-docker-socket` does not close this path. Check the
+# /   allowlist before you launch an agent on a repository that you do not
+# /   trust.
+# /
 # /   The `~/devel` mount is read-write, and file tools may reach all of
 # /   it, so the agent can edit every repository that the container sees
 # /   under `~/devel`, not only the project. See `Projects` for the
@@ -367,6 +374,17 @@
 # /   tmux the variable is absent, and these scripts do nothing. A reaper
 # /   clears the pane to `default` when the container exits, whatever the
 # /   ending is.
+# /
+# / Host tasks:
+# /   An agent can ask the host to create a worktree, open a tmux window
+# /   for it, and start OpenCode there with a prompt. The container holds
+# /   the `ai_worktree_task` command, which writes a task into the task
+# /   folder `/tmp/ai-host-tasks-<user>`. The daemon `bin/ai_host_daemon`
+# /   on the host watches that folder and runs an allowlisted program for
+# /   the task. Every launch prepares the folder and starts the daemon, and
+# /   the container mounts the folder at the same path. The variable
+# /   `AI_HOST_TASKS_DIR` names that path. The allowlist is
+# /   `~/devel/dotfiles/.config/ai-host-daemon/allowed-commands`.
 
 import contextlib
 import datetime
@@ -431,6 +449,10 @@ TMUX_PANE_STATES_DIR_PREFIX = "/tmp/tmux-pane-states-"
 # mount. A mount below another mount needs its mountpoint inside the parent
 # source, and the fresh per-run directory holds no such mountpoint.
 CONTAINER_TMUX_PANE_STATES_DIR_PREFIX = "/run/tmux-pane-states-"
+# Prefix of the task folder that the host task daemon watches and the
+# container writes to. The user name follows the prefix. See the `Host tasks`
+# section of the help.
+HOST_TASKS_DIR_PREFIX = "/tmp/ai-host-tasks-"
 # Variables that the launcher or the image sets for the container, or that
 # the launcher relays on its own. An entry for one of these in the `env_map` or
 # the `env_values` of the profile, or in `AGENTS_ADDITIONAL_ENV_VARS`, would
@@ -443,6 +465,7 @@ RESERVED_ENV_VARS = frozenset(
         "AGENT_FAST_PERMISSIONS",
         "AGENT_PROFILE",
         "AI_DEFAULT_NEXT",
+        "AI_HOST_TASKS_DIR",
         "OPENCODE_CONFIG_DIR",
         "OPENCODE_CONFIG",
         "OPENCODE_CONFIG_CONTENT",
@@ -501,6 +524,8 @@ AGENT_BINARIES = (
     "ai_git_commit",
     "ai_git_new_branch",
     "ai_git_rebase_continue",
+    "ai_host_run_command",
+    "ai_worktree_task",
     "pane-state",
     "chime",
     "running",
@@ -611,20 +636,27 @@ def main():
     config_content = build_config_content(profile_config, profile, model)
     fast_permissions = build_fast_permissions(profile_config, profile)
 
-    # The pane state directory stays shared with the host. The
-    # per-run `/tmp` directory holds the caches and the shared
-    # directory. No two runs share it. Another user has no business
-    # in any of them.
+    # The pane state directory and the task folder stay shared with the
+    # host. The per-run `/tmp` directory holds the caches, the shared
+    # directory, and the mountpoint of the task folder. No two runs share
+    # it. Another user has no business in any of them.
     prepare_tmp_dirs(
         (
             (profile_paths.pane_states_dir, 0o700),
+            (profile_paths.host_tasks_dir, 0o700),
             (f"{container_tmp_dir}/xdg_cache", 0o700),
             (f"{container_tmp_dir}/npm_cache", 0o700),
             (f"{container_tmp_dir}/xdg_data", 0o700),
             (f"{container_tmp_dir}/xdg_state", 0o700),
             (profile_paths.shared_dir, 0o700),
+            (
+                f"{container_tmp_dir}/"
+                f"{os.path.basename(profile_paths.host_tasks_dir)}",
+                0o700,
+            ),
         )
     )
+    start_host_daemon(paths)
 
     channel = options.channel
     # The lock is per user and channel, so two launches that build an
@@ -1330,6 +1362,10 @@ class ProfilePaths:
     # The container path of that directory,
     # `CONTAINER_TMUX_PANE_STATES_DIR_PREFIX` followed by the user name.
     container_pane_states_dir: str
+    # The host task folder of the user, `HOST_TASKS_DIR_PREFIX` followed by
+    # the user name. The container mounts it at the same path. See the
+    # `Host tasks` section of the help.
+    host_tasks_dir: str
 
 
 def resolve_profile_paths(home, username, profile, container_tmp_dir):
@@ -1342,6 +1378,7 @@ def resolve_profile_paths(home, username, profile, container_tmp_dir):
         container_pane_states_dir=(
             f"{CONTAINER_TMUX_PANE_STATES_DIR_PREFIX}{username}"
         ),
+        host_tasks_dir=f"{HOST_TASKS_DIR_PREFIX}{username}",
     )
 
 
@@ -1810,6 +1847,35 @@ def ensure_launcher_data_dir(directory):
         os.chmod(directory, 0o700)
     except OSError as error:
         die(f"cannot set the mode of {directory}: {error}")
+
+
+# -----------------------------------------------------------------------------
+# Host tasks.
+# -----------------------------------------------------------------------------
+
+
+def start_host_daemon(paths):
+    # Starts the daemon that runs tasks for agents. The command waits until
+    # the daemon is ready, and a running daemon is not an error. A failure
+    # only warns, because the container works without host tasks.
+    daemon = f"{paths.dotfiles_dir}/bin/ai_host_daemon"
+    try:
+        result = subprocess.run(
+            [daemon, "start"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as error:
+        log(f"Warning: cannot start the host task daemon: {error}")
+        return
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip()
+        if detail:
+            log(detail)
+        else:
+            log("Warning: the host task daemon did not start")
 
 
 # -----------------------------------------------------------------------------
@@ -2475,6 +2541,17 @@ def scratch_space_args(profile_paths):
         ),
         "--env",
         f"TMUX_PANE_STATES_DIR={profile_paths.container_pane_states_dir}",
+        # The task folder stays shared with the host daemon. The target
+        # sits inside the per-run `/tmp` mount, at the empty directory that
+        # the launcher creates there. See the `Host tasks` section of the
+        # help.
+        "--volume",
+        (
+            f"{profile_paths.host_tasks_dir}:"
+            f"{profile_paths.host_tasks_dir}"
+        ),
+        "--env",
+        f"AI_HOST_TASKS_DIR={profile_paths.host_tasks_dir}",
         # Chromium, which `agent-browser` drives, keeps the memory of its
         # renderers in `/dev/shm`. Docker gives a container 64 MB there, and
         # large pages crash the renderers at that size.

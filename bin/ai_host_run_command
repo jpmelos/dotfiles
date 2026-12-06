@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+set -euo pipefail
+trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
+
+#/ Send a command to the host task daemon and print the output of the task.
+#/
+#/ Usage:
+#/   ai_host_run_command [--timeout <seconds>] [--working-directory <dir>]
+#/                       -- <command-identifier> [args...]
+#/
+#/ The command reads the task folder from `AI_HOST_TASKS_DIR`. It writes one
+#/ task file there, waits for the host daemon to claim it, then prints the
+#/ output of the task as it grows. The first word after `--` is the command
+#/ identifier of the daemon allowlist, and the other words are its arguments.
+#/
+#/ Exit status:
+#/   The exit status of the task, or `128` plus the signal number when a
+#/   signal ended it. `124` for a timeout. `125` when the daemon refused the
+#/   task, when no daemon claimed it, when the task did not start, when the
+#/   output limit stopped it, or when the runner stopped sending heartbeats.
+
+usage_error() {
+    echo "Error: $1" >&2
+    exit 1
+}
+
+timeout_seconds=""
+working_directory=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --timeout)
+            [ "$#" -ge 2 ] || usage_error "'--timeout' needs a value."
+            timeout_seconds="$2"
+            shift 2
+            ;;
+        --working-directory)
+            [ "$#" -ge 2 ] \
+                || usage_error "'--working-directory' needs a value."
+            working_directory="$2"
+            shift 2
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            usage_error "unknown option: $1"
+            ;;
+    esac
+done
+
+if [ "$#" -eq 0 ]; then
+    usage_error "the command identifier is missing."
+fi
+
+case "$timeout_seconds" in
+    "") ;;
+    *[!0-9]*) usage_error "'--timeout' needs a whole number of seconds." ;;
+esac
+
+task_dir="${AI_HOST_TASKS_DIR:-}"
+if [ -z "$task_dir" ]; then
+    echo "Error: AI_HOST_TASKS_DIR is not set." >&2
+    exit 1
+fi
+if [ ! -d "$task_dir" ]; then
+    echo "Error: the task folder $task_dir does not exist." >&2
+    exit 1
+fi
+
+if [ -z "$working_directory" ]; then
+    working_directory="$(pwd -P)"
+fi
+
+task_id="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+
+# Build the command array one word at a time. `jq -n --arg` takes each word
+# as a value, so a word that starts with a dash stays an argument.
+command_json="["
+separator=""
+for word in "$@"; do
+    word_json="$(jq -n --arg word "$word" '$word')"
+    command_json+="$separator$word_json"
+    separator=","
+done
+command_json+="]"
+
+task_filter='
+{
+    version: 1,
+    working_directory: $working_directory,
+    command: $command,
+    requested_by: $requested_by
+}
++ (if $timeout_seconds == "" then {}
+   else {timeout_seconds: ($timeout_seconds | tonumber)} end)
+'
+
+umask 077
+temp_file="$task_dir/.$task_id.tmp"
+task_file="$task_dir/$task_id.json"
+output_file="$task_dir/${task_id}__output.txt"
+heartbeat_file="$task_dir/${task_id}__heartbeat"
+result_file="$task_dir/${task_id}__result.json"
+
+jq -n \
+    --arg working_directory "$working_directory" \
+    --arg requested_by "${AGENT_CONTAINER_NAME:-}" \
+    --arg timeout_seconds "$timeout_seconds" \
+    --argjson command "$command_json" \
+    "$task_filter" > "$temp_file"
+mv -f "$temp_file" "$task_file"
+
+# The daemon claims the task by renaming the task file. After 15 checks, no
+# daemon is running.
+checks=0
+while [ -e "$task_file" ]; do
+    checks=$((checks + 1))
+    if [ "$checks" -ge 15 ]; then
+        rm -f "$task_file"
+        echo "Error: no host task daemon claimed the task; launch \`oc\` on" \
+            "the host to start one." >&2
+        exit 125
+    fi
+    sleep 1
+done
+
+printed_bytes=0
+
+# Print the output that arrived since the last call.
+print_new_output() {
+    [ -f "$output_file" ] || return 0
+    local size
+    size="$(wc -c < "$output_file")"
+    local new_bytes=$((size - printed_bytes))
+    if [ "$new_bytes" -le 0 ]; then
+        return 0
+    fi
+    # `head` stops `tail` when the file grows during the read. The pipeline
+    # signal is not an error here.
+    set +o pipefail
+    tail -c "+$((printed_bytes + 1))" "$output_file" \
+        | head -c "$new_bytes"
+    set -o pipefail
+    printed_bytes="$size"
+}
+
+# The runner writes a number that grows every 2 seconds. A number that stays
+# the same for 15 checks in a row means that the runner is gone. A missing
+# file counts as no change.
+stalled_checks=0
+last_heartbeat=""
+while true; do
+    sleep 1
+    print_new_output
+    if [ -e "$result_file" ]; then
+        print_new_output
+        break
+    fi
+    heartbeat_number=""
+    if [ -f "$heartbeat_file" ]; then
+        heartbeat_number="$(cat "$heartbeat_file" 2> /dev/null || true)"
+    fi
+    if [ -n "$heartbeat_number" ] \
+        && [ "$heartbeat_number" != "$last_heartbeat" ]; then
+        last_heartbeat="$heartbeat_number"
+        stalled_checks=0
+    else
+        stalled_checks=$((stalled_checks + 1))
+        if [ "$stalled_checks" -ge 15 ]; then
+            echo "Error: the task runner stopped sending heartbeats." >&2
+            exit 125
+        fi
+    fi
+done
+
+if ! status="$(jq -r '.status // empty' "$result_file")"; then
+    echo "Error: cannot read the result of the task." >&2
+    exit 125
+fi
+
+case "$status" in
+    completed)
+        exit_code="$(jq -r '.exit_code // empty' "$result_file")"
+        signal_number="$(jq -r '.signal // empty' "$result_file")"
+        if [ -n "$exit_code" ]; then
+            exit "$exit_code"
+        fi
+        if [ -n "$signal_number" ]; then
+            exit $((128 + signal_number))
+        fi
+        exit 0
+        ;;
+    timed_out)
+        exit 124
+        ;;
+    *)
+        message="$(jq -r '.message // empty' "$result_file")"
+        if [ -n "$message" ]; then
+            echo "Error: $message" >&2
+        else
+            echo "Error: the task ended with status '$status'." >&2
+        fi
+        exit 125
+        ;;
+esac

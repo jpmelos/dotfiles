@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+set -euo pipefail
+trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
+
+#/ Create a worktree and start OpenCode in it with a prompt.
+#/
+#/ Usage:
+#/   worktree_task [--base <ref>] <branch> <prompt>
+#/
+#/ The command finds the main repository of the current folder and creates
+#/ the worktree with the `jpenv-bin/worktree` command of the project, or with
+#/ the default `worktree` command when the project has none. Then it opens a
+#/ window in the single tmux session, with a shell on the left and a shell on
+#/ the right, both in the worktree. It types `oc` with the prompt into the
+#/ left shell. The command never starts a tmux server and never takes the
+#/ focus.
+
+usage_error() {
+    echo "Error: $1" >&2
+    exit 1
+}
+
+base=""
+base_is_set=false
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --base)
+            [ "$#" -ge 2 ] || usage_error "'--base' needs a ref."
+            base="$2"
+            base_is_set=true
+            shift 2
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            usage_error "unknown option: $1"
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [ "$#" -eq 0 ]; then
+    usage_error "the branch name is missing."
+fi
+branch_name="$1"
+shift
+if [ "$#" -eq 0 ]; then
+    usage_error "the prompt is missing."
+fi
+if [ "$#" -gt 1 ]; then
+    usage_error "'worktree_task' takes one prompt argument."
+fi
+prompt="$1"
+case "$prompt" in
+    *[![:space:]]*) ;;
+    *) usage_error "the prompt is empty." ;;
+esac
+
+if ! git_common_dir="$(
+    git rev-parse --path-format=absolute --git-common-dir 2> /dev/null
+)"; then
+    echo "Error: not inside a git repository." >&2
+    exit 1
+fi
+main_repo_dir="$(dirname "$git_common_dir")"
+
+worktree_command="$main_repo_dir/jpenv-bin/worktree"
+if [ -e "$worktree_command" ] || [ -L "$worktree_command" ]; then
+    if [ ! -f "$worktree_command" ] || [ ! -x "$worktree_command" ]; then
+        echo "Error: $worktree_command is not an executable file." >&2
+        exit 1
+    fi
+else
+    default_bin_dir="${JPENV_BIN_DEFAULT_DIR:-}"
+    if [ -z "$default_bin_dir" ]; then
+        default_bin_dir="$HOME/devel/dotfiles/jpenv-bin-default"
+    fi
+    worktree_command="$default_bin_dir/worktree"
+    if [ ! -f "$worktree_command" ] || [ ! -x "$worktree_command" ]; then
+        echo "Error: no executable worktree command at" \
+            "$worktree_command." >&2
+        exit 1
+    fi
+fi
+
+status=0
+if [ "$base_is_set" = true ]; then
+    ( cd "$main_repo_dir" \
+        && "$worktree_command" new --base "$base" "$branch_name" ) \
+        || status=$?
+else
+    ( cd "$main_repo_dir" \
+        && "$worktree_command" new "$branch_name" ) || status=$?
+fi
+if [ "$status" -ne 0 ]; then
+    exit "$status"
+fi
+
+worktree_path="$(
+    git -C "$main_repo_dir" worktree list --porcelain \
+        | awk -v ref="branch refs/heads/$branch_name" '
+            /^worktree / { path = substr($0, 10) }
+            $0 == ref && !found { found = 1; result = path }
+            END { if (found) print result }
+        '
+)"
+if [ -z "$worktree_path" ]; then
+    echo "Error: the worktree of branch '$branch_name' is missing after" \
+        "'new'." >&2
+    exit 1
+fi
+
+if ! command -v tmux > /dev/null 2>&1; then
+    echo "Error: tmux is not installed. The worktree stays at" \
+        "$worktree_path." >&2
+    exit 1
+fi
+
+status=0
+sessions="$(tmux list-sessions -F '#{session_name}' 2> /dev/null)" \
+    || status=$?
+if [ "$status" -ne 0 ]; then
+    echo "Error: cannot list the tmux sessions. Start tmux and try again." \
+        "The worktree stays at $worktree_path." >&2
+    exit 1
+fi
+session_count="$(printf '%s\n' "$sessions" | grep -c . || true)"
+if [ "$session_count" -ne 1 ]; then
+    echo "Error: expected exactly one tmux session, found" \
+        "$session_count. The worktree stays at $worktree_path." >&2
+    exit 1
+fi
+session_name="$(printf '%s\n' "$sessions" | grep . | head -n 1)"
+
+window_name="$(basename "$worktree_path")"
+left_pane=""
+if ! left_pane="$(tmux new-window -d -P -F '#{pane_id}' \
+    -t "$session_name:" -n "$window_name" -c "$worktree_path")"; then
+    echo "Error: the worktree exists at $worktree_path, but the tmux window" \
+        "failed." >&2
+    exit 1
+fi
+
+if ! tmux split-window -d -h -l 50% -t "$left_pane" \
+    -c "$worktree_path"; then
+    echo "Error: the worktree exists at $worktree_path, but the right pane" \
+        "failed." >&2
+    exit 1
+fi
+
+# The shell in the pane runs after this script ends, so the file must stay
+# until that shell reads it. The typed command removes the file.
+prompt_file="$(mktemp)"
+printf '%s' "$prompt" > "$prompt_file"
+quoted_prompt_file="$(printf '%q' "$prompt_file")"
+typed_command="oc -- --prompt"
+typed_command+=" \"\$(cat $quoted_prompt_file && rm"
+typed_command+=" $quoted_prompt_file)\""
+
+if ! tmux send-keys -l -t "$left_pane" "$typed_command"; then
+    # Nothing reads the file when the text never reaches the pane.
+    rm -f -- "$prompt_file"
+    echo "Error: the worktree exists at $worktree_path, but the command" \
+        "could not be typed into the window." >&2
+    exit 1
+fi
+if ! tmux send-keys -t "$left_pane" Enter; then
+    echo "Error: the worktree exists at $worktree_path, but the command" \
+        "could not be started in the window." >&2
+    exit 1
+fi
+
+printf 'Worktree: %s\n' "$worktree_path"
+printf 'Window: %s:%s\n' "$session_name" "$window_name"

@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -euo pipefail
+trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
+
+#/ Ask the host to create a worktree and start OpenCode there with a prompt.
+#/
+#/ Usage:
+#/   ai_worktree_task [--base <ref>] <branch> <<'EOF'
+#/   <prompt>
+#/   EOF
+#/
+#/ The prompt comes from standard input. The command sends a `worktree_task`
+#/ task to the host task daemon and prints the output of the task. The host
+#/ creates the worktree, opens a window in the single tmux session without a
+#/ focus change, and starts `oc` in that window with the prompt.
+
+usage_error() {
+    echo "Error: $1" >&2
+    exit 1
+}
+
+base=""
+base_is_set=false
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --base)
+            [ "$#" -ge 2 ] || usage_error "'--base' needs a ref."
+            base="$2"
+            base_is_set=true
+            shift 2
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            usage_error "unknown option: $1"
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [ "$#" -eq 0 ]; then
+    usage_error "the branch name is missing."
+fi
+branch_name="$1"
+shift
+if [ "$#" -gt 0 ]; then
+    usage_error "'ai_worktree_task' accepts one branch name."
+fi
+
+prompt="$(cat)"
+case "$prompt" in
+    *[![:space:]]*) ;;
+    *) usage_error "the prompt is empty." ;;
+esac
+
+if [ "$base_is_set" = true ]; then
+    ai_host_run_command -- worktree_task --base "$base" "$branch_name" \
+        "$prompt"
+else
+    ai_host_run_command -- worktree_task "$branch_name" "$prompt"
+fi

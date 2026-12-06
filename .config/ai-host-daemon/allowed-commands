@@ -1,0 +1,7 @@
+# Programs that the host task daemon runs for agents.
+#
+# Each line is `<identifier> = <path>`. A `~/` at the start of the path means
+# the home folder. A line that starts with `#` is a comment. An agent task
+# names the identifier as the first word of its command.
+
+worktree_task = ~/devel/dotfiles/bin/worktree_task
