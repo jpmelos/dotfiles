@@ -1,6 +1,7 @@
 # Task that watches news sources and reports what is new.
 #
-# Register a source with `/news new <name> <URL>`. A source is any URL that
+# Register a source with `/news new <name> <URL>`. The bot asks for the name
+# and the URL when the command omits them. A source is any URL that
 # returns text, such as an RSS feed, a changelog, or a commit log. Fetch all
 # sources with `/news` or `/news fetch`, fetch one with `/news fetch <name>`,
 # list them with `/news list`, and remove one with `/news drop <name>`. The
@@ -20,9 +21,9 @@ DESCRIPTION = "Watch news sources and report what is new."
 HELP = (
     "Commands:\n"
     "/news: fetch all sources.\n"
-    "/news new <name> <URL>: register a source.\n"
+    "/news new [<name> [<URL>]]: register a source.\n"
     "/news list: list the sources.\n"
-    "/news fetch [name]: fetch all sources, or one source.\n"
+    "/news fetch [<name>]: fetch all sources, or one source.\n"
     "/news drop <name>: remove a source.\n"
 )
 SHORTHAND = "n"
@@ -65,6 +66,8 @@ STATE_MAX_CHARS = 1000
 # The chat shows these previews, so one long error never floods a message.
 ERROR_PREVIEW_LIMIT = 300
 LIST_STATE_PREVIEW_LIMIT = 200
+# The interactive prompt of `/news new` waits this long for each reply.
+ASK_TIMEOUT = 300
 # The base of the OpenCode Go inference API.
 OPENCODE_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
 OPENCODE_USER_AGENT = "jpmelos-telegram-news/1.0"
@@ -79,9 +82,9 @@ API_RETRY_MAX_DELAY = 8.0
 USAGE = (
     "Usage:\n"
     "/news\n"
-    "/news new <name> <URL>\n"
+    "/news new [<name> [<URL>]]\n"
     "/news list\n"
-    "/news fetch [name] [--quiet]\n"
+    "/news fetch [<name>] [--quiet]\n"
     "/news drop <name>"
 )
 # One ID per run tags every request to OpenCode Go.
@@ -138,22 +141,24 @@ def run(ctx, args=None):
 
 def run_new(ctx, words):
     # Registers one source with an empty state, so the first fetch reports
-    # the current items.
-    if len(words) != 2:
-        raise TaskError(f"Usage: /news new <name> <URL>\n{USAGE}")
-    name, url = words
-    if SOURCE_NAME_PATTERN.fullmatch(name) is None:
-        raise TaskError(
-            "The source name must hold 1 to 64 letters, digits, dots, "
-            "dashes, or underscores, and start with a letter or digit."
-        )
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise TaskError("The URL must start with http:// or https://.")
+    # the current items. Asks for the name and the URL when `words` omits
+    # them.
+    if len(words) > 2:
+        raise TaskError(f"Usage: /news new [<name> [<URL>]]\n{USAGE}")
     sources = load_sources(ctx)
+    if words:
+        name = words[0]
+        check_source_name(name)
+    else:
+        name = ask_source_name(ctx)
     existing = find_source(sources, name)
     if existing is not None:
         raise TaskError(f"News source {existing!r} already exists.")
+    if len(words) == 2:
+        url = words[1]
+        check_source_url(url)
+    else:
+        url = ask_source_url(ctx)
     sources[name] = {
         "url": url,
         "state": "",
@@ -162,6 +167,47 @@ def run_new(ctx, words):
     save_sources(ctx, sources)
     ctx.say(f"Added news source {name!r}.")
     return f"Added news source {name}."
+
+
+def check_source_name(name):
+    if SOURCE_NAME_PATTERN.fullmatch(name) is None:
+        raise TaskError(
+            "The source name must hold 1 to 64 letters, digits, dots, "
+            "dashes, or underscores, and start with a letter or digit."
+        )
+
+
+def check_source_url(url):
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise TaskError("The URL must start with http:// or https://.")
+
+
+def ask_source_name(ctx):
+    # Asks for one source name, and lets the bot ask again when the reply
+    # does not match the shape of a name.
+    reply = ctx.ask(
+        "News source name? Reply with 1 to 64 letters, digits, dots, "
+        "dashes, or underscores, starting with a letter or digit.",
+        pattern=SOURCE_NAME_PATTERN.pattern,
+        timeout=ASK_TIMEOUT,
+    )
+    name = reply.strip()
+    check_source_name(name)
+    return name
+
+
+def ask_source_url(ctx):
+    # Asks for one source URL, and lets the bot ask again when the reply
+    # does not look like an HTTP or HTTPS URL.
+    reply = ctx.ask(
+        "News source URL? Reply with the http:// or https:// URL.",
+        pattern=r"https?://\S+",
+        timeout=ASK_TIMEOUT,
+    )
+    url = reply.strip()
+    check_source_url(url)
+    return url
 
 
 def run_list(ctx, words):
@@ -288,7 +334,7 @@ def parse_fetch_words(words):
         if flag.startswith("-"):
             raise TaskError(f"Unknown argument {word!r} for fetch.\n{USAGE}")
         if name is not None:
-            raise TaskError(f"Usage: /news fetch [name] [--quiet]\n{USAGE}")
+            raise TaskError(f"Usage: /news fetch [<name>] [--quiet]\n{USAGE}")
         name = word
     return quiet, name
 
