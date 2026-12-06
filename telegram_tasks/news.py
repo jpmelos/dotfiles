@@ -2,10 +2,10 @@
 #
 # Register a source with `/news new <name> <URL>`. A source is any URL that
 # returns text, such as an RSS feed, a changelog, or a commit log. Fetch all
-# sources with `/news fetch`, fetch one with `/news fetch <name>`, list them
-# with `/news list`, and remove one with `/news drop <name>`. The task fetches
-# every source each day at 04:00 local time and sends the new items to the
-# chat.
+# sources with `/news` or `/news fetch`, fetch one with `/news fetch <name>`,
+# list them with `/news list`, and remove one with `/news drop <name>`. The
+# task fetches every source each day at 04:00 local time and sends the new
+# items to the chat.
 #
 # The task stores the sources in `sources.json` in the task state. For each
 # source, the language model returns a report and a short description of the
@@ -19,6 +19,7 @@ NAME = "news"
 DESCRIPTION = "Watch news sources and report what is new."
 HELP = (
     "Commands:\n"
+    "/news: fetch all sources.\n"
     "/news new <name> <URL>: register a source.\n"
     "/news list: list the sources.\n"
     "/news fetch [name]: fetch all sources, or one source.\n"
@@ -26,9 +27,6 @@ HELP = (
 )
 SHORTHAND = "n"
 MENU = True
-MENU_COMMANDS = (
-    ("news_fetch", "Fetch all news sources, or one.", ("fetch",)),
-)
 # A full fetch asks the model once per source, so it can take a while.
 TIMEOUT = 3600
 # Fetch every source each day at 04:00 local time. The quiet flag keeps the
@@ -80,6 +78,7 @@ API_RETRY_INITIAL_DELAY = 0.5
 API_RETRY_MAX_DELAY = 8.0
 USAGE = (
     "Usage:\n"
+    "/news\n"
     "/news new <name> <URL>\n"
     "/news list\n"
     "/news fetch [name] [--quiet]\n"
@@ -120,8 +119,7 @@ def run(ctx, args=None):
     _CTX = ctx
     words = list(args or [])
     if not words:
-        ctx.say(USAGE)
-        return "Showed the news commands."
+        return run_fetch(ctx, [])
     command = normalize_dashes(words[0]).lower()
     rest = words[1:]
     if command in ("help", "--help", "--h"):

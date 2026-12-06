@@ -214,7 +214,7 @@ def main(
     Chat commands:
       /<task> [...] - start a task; only one task runs at a time. The
       task name is its declared NAME, and any shorthand works too
-      (/budget_sync, /b, /br). A task may also define extra menu
+      (/budget_sync, /b). A task may also define extra menu
       commands in MENU_COMMANDS, which start the same task with preset
       words.
       /status - show uptime, the running task, and the last result
@@ -232,8 +232,8 @@ def main(
       letter or digit. The NAME is the task name in /<task>, /status,
       and the state directory. A task module must define NAME and run,
       and may define DESCRIPTION, TIMEOUT, SCHEDULE, SCHEDULE_ARGS,
-      SHORTHAND, SHORTHANDS, MENU, MENU_COMMANDS, HELP, and shutdown.
-      SHORTHAND holds
+      SHORTHAND, SHORTHANDS, COMMAND, MENU, MENU_COMMANDS, HELP, and
+      shutdown. SHORTHAND holds
       one shorthand string such as "bs", and SHORTHANDS holds a tuple
       or list of them; a shorthand works everywhere the task name
       works, including as
@@ -243,6 +243,8 @@ def main(
       the flags it accepts, shown under the task in /help. Set MENU to
       True to list the task in the Telegram menu; without it the task
       still runs as /<task> and appears in /help, but the menu omits it.
+      Set COMMAND to False to keep the task out of /<task> and /help, so
+      it runs only from SCHEDULE and MENU_COMMANDS.
       MENU_COMMANDS holds extra menu entries for the task as a tuple
       or list of (command, description) or (command, description, args)
       entries. Each command holds letters, digits, and _, starting with
@@ -939,6 +941,7 @@ class TaskSpec:
     path: str
     description: str
     shorthands: tuple = ()
+    command: bool = True
     menu: bool = False
     help: str = ""
     menu_commands: tuple = ()
@@ -974,8 +977,9 @@ def read_task_name(path):
 def read_task_menu(path):
     # Returns True when the task file sets MENU to True, else False. Only
     # an explicit MENU = True opts the task into the Telegram menu; the
-    # task still runs as a command and appears in /help without it. Read
-    # from the syntax tree, so no task code runs.
+    # task still runs as a command and appears in /help without it, unless
+    # the task sets COMMAND to False. Read from the syntax tree, so no task
+    # code runs.
     try:
         with open(path, encoding="utf-8") as handle:
             tree = ast.parse(handle.read(), filename=path)
@@ -995,10 +999,33 @@ def read_task_menu(path):
     return False
 
 
+def read_task_command(path):
+    # Returns True unless the task file sets COMMAND to False. The NAME and
+    # shorthands then never start the task. Read from the syntax tree, so no
+    # task code runs.
+    try:
+        with open(path, encoding="utf-8") as handle:
+            tree = ast.parse(handle.read(), filename=path)
+    except (OSError, SyntaxError, ValueError):
+        return True
+    for node in tree.body:
+        if not (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "COMMAND"
+        ):
+            continue
+        if isinstance(node.value, ast.Constant):
+            return node.value.value is not False
+        return True
+    return True
+
+
 def discover_tasks(tasks_dir):
     # Lists the tasks without executing their code. NAME, DESCRIPTION,
-    # HELP, SHORTHAND, SHORTHANDS, MENU, and MENU_COMMANDS come from a
-    # syntax tree scan, so listing never runs task code. Files that
+    # HELP, SHORTHAND, SHORTHANDS, COMMAND, MENU, and MENU_COMMANDS come
+    # from a syntax tree scan, so listing never runs task code. Files that
     # start with _ or . are ignored. The file name is not the task
     # name; NAME declares it.
     specs = {}
@@ -1029,6 +1056,7 @@ def discover_tasks(tasks_dir):
             path=path,
             description=read_task_description(path),
             shorthands=shorthands,
+            command=read_task_command(path),
             menu=read_task_menu(path),
             help=read_task_help(path),
             menu_commands=read_task_menu_commands(path),
@@ -1076,14 +1104,17 @@ def build_task_command_map(specs):
     # Maps every accepted chat command to its (task spec, preset args).
     # Accepts the declared NAME (for example budget_sync) and every
     # shorthand (for example b), plus their Telegram menu names, with no
-    # preset args. Also accepts each MENU_COMMANDS entry, with its preset
-    # args plus any words after the command. Keys are lowercased because
-    # incoming commands arrive lowercased. Task names win over custom
-    # commands, and the first task in sorted order wins otherwise, so
-    # the choice stays deterministic.
+    # preset args. A task with COMMAND set to False contributes no NAME or
+    # shorthand commands. Also accepts each MENU_COMMANDS entry, with its
+    # preset args plus any words after the command. Keys are lowercased
+    # because incoming commands arrive lowercased. Task names win over
+    # custom commands, and the first task in sorted order wins otherwise,
+    # so the choice stays deterministic.
     mapping = {}
     for task_name in sorted(specs):
         spec = specs[task_name]
+        if not spec.command:
+            continue
         candidates = {task_name.lower(), menu_command_for_task(task_name)}
         for shorthand in spec.shorthands:
             candidates.add(shorthand.lower())
@@ -2113,14 +2144,14 @@ class Bot:
         # Publishes the command menu via setMyCommands, so clients show
         # the commands in the menu and autocomplete. Only tasks that set
         # MENU to True appear here, plus each MENU_COMMANDS entry; the
-        # rest still run as commands and appear in /help. Task commands
-        # come first, sorted alphabetically, then the other commands,
-        # also sorted alphabetically. A failure only warns, so polling
-        # still starts without a menu.
+        # rest still run as commands and appear in /help, unless COMMAND
+        # is False. Task commands come first, sorted alphabetically, then
+        # the other commands, also sorted alphabetically. A failure only
+        # warns, so polling still starts without a menu.
         specs = discover_tasks(self.tasks_dir)
         seen = {}
         for name in sorted(specs):
-            if not specs[name].menu:
+            if not specs[name].menu or not specs[name].command:
                 continue
             menu_command = menu_command_for_task(name)
             if not menu_command:
@@ -2311,6 +2342,8 @@ class Bot:
         lines = ["Commands:", ""]
         seen = {}
         for name in sorted(specs):
+            if not specs[name].command:
+                continue
             menu_command = menu_command_for_task(name)
             if not menu_command:
                 continue
