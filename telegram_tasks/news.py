@@ -13,8 +13,9 @@
 # current state, such as "Last seen version: 2.4.5". The next fetch sends that
 # description back to the model, so the model reports only what changed.
 #
-# The model API key and model come from `telegram_bot.opencode.api_key` and
-# `telegram_bot.opencode.model` in `~/config.json`.
+# The model API key and model come from
+# `telegram_bot.tasks.news.opencode.api_key` and
+# `telegram_bot.tasks.news.opencode.model` in `~/config.json`.
 
 NAME = "news"
 DESCRIPTION = "Watch news sources and report what is new."
@@ -692,11 +693,11 @@ def _log(text):
 
 def load_llm_settings():
     try:
-        api_key = read_config_text("telegram_bot.opencode.api_key")
+        api_key = read_config_text("telegram_bot.tasks.news.opencode.api_key")
     except TaskError as error:
         raise TaskError(f"The model API key is missing: {error}") from error
     try:
-        model = read_config_text("telegram_bot.opencode.model")
+        model = read_config_text("telegram_bot.tasks.news.opencode.model")
     except TaskError as error:
         raise TaskError(f"The model is missing: {error}") from error
     return api_key, model

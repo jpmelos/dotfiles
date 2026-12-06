@@ -6,11 +6,11 @@
 # `--questrade-config-token`.
 #
 # BMO comes from `agent-browser` downloads. Wise comes from the Wise API with
-# the token in `wise.api_key`, without a browser. The Wise cache lives in
-# the task state directory as JSON, so `--no-download` reuses the last Wise
-# fetch, same as it reuses the last BMO statements. The balances cache lives
-# there too, so `--no-download` still sends the last BMO, Wise, and Questrade
-# balances to YNAB.
+# the token in `telegram_bot.tasks.budget_sync.wise.api_key`, without a
+# browser. The Wise cache lives in the task state directory as JSON, so
+# `--no-download` reuses the last Wise fetch, same as it reuses the last BMO
+# statements. The balances cache lives there too, so `--no-download` still
+# sends the last BMO, Wise, and Questrade balances to YNAB.
 #
 # Every bank entry needs a decision in `transactions.json` in the task state:
 # its YNAB payee and memo, or its split parts with payee, amount, and memo
@@ -297,7 +297,9 @@ def run(ctx, args=None):
     )
     ctx.say("Budget sync started.")
     try:
-        ynab_api_key = read_config_text("ynab.api_key")
+        ynab_api_key = read_config_text(
+            "telegram_bot.tasks.budget_sync.ynab.api_key"
+        )
     except TaskError as error:
         _say(f"Cannot start: {error}")
         raise TaskError("YNAB API key is missing.") from error
@@ -580,12 +582,16 @@ def load_opencode_settings():
     # when the configuration misses them. A miss only skips the LLM, so the
     # run falls back to the manual payee questions.
     try:
-        api_key = read_config_text("telegram_bot.opencode.api_key")
+        api_key = read_config_text(
+            "telegram_bot.tasks.budget_sync.opencode.api_key"
+        )
     except TaskError as error:
         _log(f"Payee suggestions run without the LLM: {error}")
         return None, None
     try:
-        model = read_config_text("telegram_bot.opencode.model")
+        model = read_config_text(
+            "telegram_bot.tasks.budget_sync.opencode.model"
+        )
     except TaskError as error:
         _log(f"Payee suggestions run without the LLM: {error}")
         return None, None
@@ -936,8 +942,12 @@ def run_download(ctx, paths, start_date):
     # Downloads the statements from the bank, and returns the balances that
     # `download_statements` returns.
     try:
-        username = read_config_text("bmo.username")
-        password = read_config_text("bmo.password")
+        username = read_config_text(
+            "telegram_bot.tasks.budget_sync.bmo.username"
+        )
+        password = read_config_text(
+            "telegram_bot.tasks.budget_sync.bmo.password"
+        )
     except TaskError as error:
         _say(f"Cannot log in: {error}")
         raise TaskError("BMO credentials are missing.") from error
@@ -3677,18 +3687,22 @@ def start_questrade_session(token_path, force_config_token=False):
         if saved_token is None:
             _log(
                 "No saved Questrade token. "
-                "The task uses `jc get questrade.api_key`."
+                "The task uses "
+                "`jc get telegram_bot.tasks.budget_sync.questrade.api_key`."
             )
         else:
             response = redeem_questrade_token(saved_token)
             if response is None:
                 _log(
                     "Warning: Questrade rejected the saved refresh token. "
-                    "The task uses `jc get questrade.api_key`."
+                    "The task uses `jc get "
+                    "telegram_bot.tasks.budget_sync.questrade.api_key`."
                 )
     if response is None:
         try:
-            fallback = read_config_text("questrade.api_key")
+            fallback = read_config_text(
+                "telegram_bot.tasks.budget_sync.questrade.api_key"
+            )
         except TaskError as error:
             _say(f"Questrade needs a refresh token: {error}")
             raise TaskError("Questrade refresh token is missing.") from error
@@ -3697,7 +3711,7 @@ def start_questrade_session(token_path, force_config_token=False):
             _say(
                 "Questrade rejected both refresh tokens. Generate a new "
                 "token in the Questrade API Centre and save it as "
-                "questrade.api_key."
+                "telegram_bot.tasks.budget_sync.questrade.api_key."
             )
             raise TaskError("Questrade rejected both refresh tokens.")
 
@@ -3889,7 +3903,9 @@ WISE_TIMEOUT_SECONDS = 30
 # balance come from the CAD STANDARD balance, the chequing account. SAVINGS
 # balances, the jars, and other currencies stay out. That balance maps to the
 # "Wise Chequing" account in YNAB. The profile and the balance come from
-# `wise.profile_id` and `wise.balance_id` in the configuration, as strings.
+# `telegram_bot.tasks.budget_sync.wise.profile_id` and
+# `telegram_bot.tasks.budget_sync.wise.balance_id` in the configuration, as
+# strings.
 WISE_CURRENCY = "CAD"
 
 
@@ -3899,13 +3915,19 @@ def run_wise_download(ctx, paths, start_date):
     # `run_download` for BMO, but without a browser. Fetches from one day
     # before `start_date` to cover boundary postings.
     try:
-        api_token = read_config_text("wise.api_key")
+        api_token = read_config_text(
+            "telegram_bot.tasks.budget_sync.wise.api_key"
+        )
     except TaskError as error:
         _say(f"Cannot read Wise: {error}")
         raise TaskError("Wise API token is missing.") from error
     try:
-        profile_id = read_wise_id("wise.profile_id")
-        balance_id = read_wise_id("wise.balance_id")
+        profile_id = read_wise_id(
+            "telegram_bot.tasks.budget_sync.wise.profile_id"
+        )
+        balance_id = read_wise_id(
+            "telegram_bot.tasks.budget_sync.wise.balance_id"
+        )
     except TaskError as error:
         _say(f"Cannot read Wise: {error}")
         raise
