@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin/tui"
-import { createEffect, Show } from "solid-js"
+import { Show } from "solid-js"
 
 // Show the container and profile names, the current directory, and the Git
 // branch in the footer. The launcher sets the container and profile names.
@@ -34,12 +34,15 @@ export default Plugin.define({
         </Show>
       ),
     })
-    // The built-in left slot shows the working directory and branch. The
-    // status label already holds both at the right edge, so hide the built-in
-    // label and keep the rest of the slot.
-    const removePromptLocation = context.ui.slot({
-      append: "prompt.footer.status",
-      render: (props) => <HidePromptLocation context={context} sessionID={props.sessionID} />,
+    // Keep the left edge empty. The spacer keeps the live work counts and the
+    // status label at the right edge.
+    const removePromptStatus = context.ui.slot({
+      replace: "prompt.footer.status",
+      render: (props) => (
+        <Show when={props.sessionID}>
+          <box flexGrow={1} flexShrink={1} minWidth={0} />
+        </Show>
+      ),
     })
     const removeHome = context.ui.slot({
       replace: "home.footer",
@@ -59,31 +62,11 @@ export default Plugin.define({
     })
     return () => {
       removePrompt()
-      removePromptLocation()
+      removePromptStatus()
       removeHome()
     }
   },
 })
-
-function HidePromptLocation(props: { context: Plugin.Context; sessionID?: string }) {
-  createEffect(() => {
-    // Track the values that build the label, so the hide runs again when the
-    // label remounts or another session opens.
-    const sessionID = props.sessionID
-    const location = sessionID
-      ? props.context.data.session.get(sessionID)?.location
-      : props.context.data.location.default()
-    props.context.data.location.vcs.info(location)?.branch.current
-    if (sessionID) {
-      props.context.data.session.status(sessionID)
-    }
-    const label = props.context.renderer.root.findDescendantById("prompt.footer.location")
-    if (label) {
-      label.visible = false
-    }
-  })
-  return null
-}
 
 function StatusLine(props: { context: Plugin.Context; prefix: string; sessionID?: string }) {
   const location = () => {
