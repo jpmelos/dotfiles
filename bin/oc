@@ -377,9 +377,9 @@
 # /   the `running`, `ready`, and `default` scripts to mark the pane
 # /   that runs the agent, and `ready` requests the notification chime.
 # /   The `pane-state-sync` script on the host picks both up. Outside
-# /   tmux the variable is absent, and these scripts do nothing. A reaper
-# /   clears the pane to `default` when the container exits, whatever the
-# /   ending is.
+# /   tmux the variable is absent, and these scripts do nothing. The
+# /   plugin clears the pane to `default` when the session ends, and a
+# /   launch clears a stale state from an earlier run.
 # /
 # / Host tasks:
 # /   An agent can ask the host to create a worktree, open a tmux window
@@ -404,12 +404,10 @@ import pwd
 import re
 import shlex
 import shutil
-import signal
 import stat
 import subprocess
 import sys
 import tempfile
-import time
 import urllib.request
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, ROUND_DOWN, Decimal
@@ -553,11 +551,6 @@ AGENT_BINARIES = (
     "ready",
     "default",
 )
-# How old a per-run `/tmp` directory gets before a launch removes
-# it, in seconds. The container of an old directory is long gone.
-# A directory with the same container name dies at creation, even
-# when young.
-CONTAINER_TMP_MAX_AGE = 7 * 24 * 60 * 60
 # Name of the directory in the per-run `/tmp` directory that holds the copy of
 # the origin. The container mounts it at `~/.config/opencode`.
 CONFIG_COPY_DIR_NAME = "opencode_config"
@@ -588,6 +581,10 @@ def main():
     paths = resolve_host_paths()
     username = resolve_username()
 
+    # Clear a pane state that an earlier run left behind. This process replaces
+    # itself with the container, so it cannot clear the pane at exit.
+    reset_pane_state(paths)
+
     project_dirs = resolve_project_dirs(
         list_project_dirs(paths.dotfiles_dir), paths.devel_dir
     )
@@ -605,7 +602,7 @@ def main():
     check_docker_is_running()
 
     container_name = generate_container_name()
-    prune_stale_container_tmps()
+    remove_stale_container_tmps()
     container_tmp_dir = create_container_tmp_dir(container_name)
     profile_paths = resolve_profile_paths(
         paths.home, username, profile, container_tmp_dir
@@ -743,12 +740,9 @@ def main():
             reset_pane_state(paths)
             remove_container_tmp(container_tmp_dir)
 
-    # The `exec` below replaces this process, so nothing here can
-    # clear the pane or clean up after the container. A forked reaper
-    # waits on the container instead. See `spawn_state_reaper`.
-    spawn_state_reaper(
-        run_config.container_name, paths, container_tmp_dir
-    )
+    # The `exec` below replaces this process, so this process cannot clean up
+    # after the container. The next launch removes the per-run directory of a
+    # container that is no longer running. See `remove_stale_container_tmps`.
 
     # Replace this process with the container. OpenCode then owns the
     # terminal and its exit status becomes ours.
@@ -1781,19 +1775,67 @@ def create_container_tmp_dir(container_name):
     return path
 
 
-def prune_stale_container_tmps():
-    # Removes per-run `/tmp` directories older than
-    # `CONTAINER_TMP_MAX_AGE`. The names start with `opencode_`.
-    # A failure only warns, because the launch can go on with the
-    # old directories in place.
+def running_container_names():
+    # Returns the names of the running containers, or `None` when the Docker
+    # client cannot list them. A failure only warns, because the launch can go
+    # on with the old directories in place.
+    try:
+        result = subprocess.run(
+            ["docker", "ps", "--format", "{{.Names}}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as error:
+        log(f"Warning: cannot list the running containers: {error}")
+        return None
+    if result.returncode != 0:
+        log("Warning: cannot list the running containers")
+        return None
+    return set(result.stdout.splitlines())
+
+
+def process_is_alive(process_id):
+    # Whether a process with `process_id` still exists. The process ID in a
+    # per-run directory name belongs to the launcher that created it. That
+    # launcher can be in the middle of an image build, before its container
+    # exists, so its directory must stay. A process ID that another process
+    # reuses can delay the removal to a later launch.
+    if process_id <= 0:
+        return False
+    try:
+        os.kill(process_id, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return False
+    return True
+
+
+def remove_stale_container_tmps():
+    # Removes the per-run `/tmp` directory of each container that is no longer
+    # running. The directory name is the container name, `opencode_<pid>`. A
+    # directory stays when its container runs, or when its process ID still
+    # exists, because that process can be a launcher in the middle of an image
+    # build. A failure only warns, because the launch can go on with the old
+    # directories in place.
+    running_names = running_container_names()
+    if running_names is None:
+        return
     try:
         names = os.listdir("/tmp")
     except OSError as error:
         log(f"Warning: cannot list /tmp: {error}")
         return
-    now = time.time()
     for name in names:
-        if not name.startswith("opencode_"):
+        match = re.fullmatch(r"opencode_(\d+)", name)
+        if match is None:
+            continue
+        if name in running_names:
+            continue
+        if process_is_alive(int(match.group(1))):
             continue
         path = f"/tmp/{name}"
         try:
@@ -1805,12 +1847,6 @@ def prune_stale_container_tmps():
         if not stat.S_ISDIR(info.st_mode):
             continue
         if info.st_uid != os.getuid():
-            continue
-        try:
-            age = now - info.st_mtime
-        except OSError:
-            continue
-        if age < CONTAINER_TMP_MAX_AGE:
             continue
         try:
             remove_path(path)
@@ -3357,13 +3393,13 @@ def build_container_env(docker_env_values):
 
 
 # -----------------------------------------------------------------------------
-# Pane state reaper.
+# Pane state.
 # -----------------------------------------------------------------------------
 
 
 def pane_state_script(paths):
     # The `pane-state` script on the host. The container mounts the same file
-    # at `/usr/local/bin`, but the reaper runs on the host.
+    # at `/usr/local/bin`, but the launcher runs on the host.
     return os.path.join(paths.dotfiles_dir, "bin", "pane-state")
 
 
@@ -3382,59 +3418,9 @@ def reset_pane_state(paths):
         )
 
 
-def spawn_state_reaper(container_name, paths, container_tmp_dir):
-    # Forks a reaper that clears the pane and removes the per-run
-    # `/tmp` directory when the container exits. The interactive
-    # launch below replaces this process with the container, so
-    # nothing here could run after it. The reaper waits on the
-    # container instead. Without `TMUX_PANE` the pane scripts do
-    # nothing, but the leaf still needs removal.
-    try:
-        pid = os.fork()
-    except OSError as error:
-        log(f"Warning: cannot fork the pane state reaper: {error}")
-        return
-    if pid != 0:
-        return
-    try:
-        # Detach from the terminal and ignore hangup, so closing the pane does
-        # not kill the reaper before the container exits. Standard streams go
-        # to the null device, so the reaper holds no pipe open.
-        os.setsid()
-        for stream_fd in (0, 1, 2):
-            with contextlib.suppress(OSError):
-                os.close(stream_fd)
-        null_fd = os.open(os.devnull, os.O_RDWR)
-        for stream_fd in (0, 1, 2):
-            os.dup2(null_fd, stream_fd)
-        if null_fd > 2:
-            os.close(null_fd)
-        signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        wait_for_container_exit(container_name)
-        reset_pane_state(paths)
-        remove_container_tmp(container_tmp_dir)
-    finally:
-        os._exit(0)
-
-
-def wait_for_container_exit(container_name):
-    # Waits until the container stops. The container may not exist yet when
-    # the reaper starts, so poll for it first. When it never appears, or it
-    # is already gone (`--rm` removed it), there is nothing to wait for, and
-    # the caller resets the state right away.
-    for _ in range(100):
-        if container_exists(container_name):
-            break
-        time.sleep(0.2)
-    else:
-        return
-    with contextlib.suppress(OSError):
-        subprocess.run(
-            ["docker", "wait", container_name],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+# -----------------------------------------------------------------------------
+# Container state.
+# -----------------------------------------------------------------------------
 
 
 def container_exists(container_name):
