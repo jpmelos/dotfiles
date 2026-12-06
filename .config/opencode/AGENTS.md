@@ -169,6 +169,9 @@
     asks for that exact action. Staging and committing belong to the user
     alone. Leave your work unstaged and report what you changed instead, unless
     you've been explicitly asked otherwise.
+  - Assume that everything in the staging area is there because the user staged
+    it on purpose. Never unstage anything unless a task that you need to run
+    requires it.
   - When the user asks you to stage or to commit, use these commands.
     - To stage files, run `git add <path> ...`.
     - To stage hunks, run `git apply --cached <patch> ...`.
