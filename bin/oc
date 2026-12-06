@@ -27,9 +27,15 @@
 # /                     such as `2.0.26`. The version is part of the image
 # /                     tag, so each version gets its own image, and a
 # /                     switch to another version builds that image. The
-# /                     image of `latest` is rebuilt once a day. The image
-# /                     of a version is not, because a version names one
-# /                     release.
+# /                     image records the OpenCode version that it holds,
+# /                     and the launcher builds a new image only when the
+# /                     release changes, or when the Dockerfile or the
+# /                     project script changed. The launcher reads the
+# /                     newest release from the changelog of the OpenCode
+# /                     repository at most once a day, and reuses that
+# /                     version for the rest of the day. When it cannot
+# /                     read the changelog, it keeps the existing image
+# /                     and builds only when there is none.
 # /   --process-output  Capture and process output (requires a headless
 # /                     `run` with `--format json` in harness args)
 # /   --force-rebuild   Rebuild the Docker image even if it is up to date.
@@ -111,8 +117,8 @@
 # /   `sudo`.
 # /
 # /   A project with a script gets its own image, named after the
-# /   project. A change to the script rebuilds that image, and the daily
-# /   rebuild of the channel applies to it as well.
+# /   project. A change to the script rebuilds that image, and a new
+# /   OpenCode version rebuilds it as well.
 # /
 # /   The file can be a link, such as one into another repository under
 # /   `~/devel`. The target must be a regular file that you own, under
@@ -391,6 +397,7 @@ import datetime
 import errno
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import pwd
@@ -403,6 +410,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, ROUND_DOWN, Decimal
 
@@ -433,6 +441,18 @@ JC_MISSING_CONFIG_STATUS = 2
 DOCKERFILE_DIGEST_LABEL = "dockerfile_sha256"
 CONTAINER_SCRIPT_DIGEST_LABEL = "container_script_sha256"
 BUILD_DATE_LABEL = "build_date"
+OPENCODE_VERSION_LABEL = "opencode_version"
+# The changelog that names the newest OpenCode release. The `latest` channel
+# installs the release at the top of the file. The launcher reads it at most
+# once a day, and remembers the result for the rest of the day.
+OPENCODE_CHANGELOG_URL = (
+    "https://raw.githubusercontent.com/anomalyco/opencode/refs/heads/dev/"
+    "CHANGELOG.md"
+)
+CHANGELOG_TIMEOUT_SECONDS = 10
+# Name of the file in the launcher data directory that holds the version that
+# the launcher read today, or the failure of the read.
+LATEST_VERSION_CACHE_NAME = "opencode-latest-version.json"
 # Name of the file in the project root that the image build runs. The
 # Dockerfile reads it from the build context under the same name.
 CONTAINER_SCRIPT_NAME = "jpenv-container.sh"
@@ -679,6 +699,9 @@ def main():
         dockerfile_path=paths.dockerfile_path,
         home=paths.home,
         lock_path=f"{paths.launcher_data_dir}/img-lock-{channel}",
+        latest_version_path=(
+            f"{paths.launcher_data_dir}/{LATEST_VERSION_CACHE_NAME}"
+        ),
         container_script=container_script,
     )
     ensure_image(options, image_spec)
@@ -1981,24 +2004,116 @@ def read_container_script(project_root, paths, hidden_dirs):
 class ImageSpec:
     # The image reference, `<repository>:<channel>`.
     name: str
-    # The OpenCode version that the image installs. It
-    # is also the tag of the image.
+    # The channel that the image installs, and its tag. `latest` means the
+    # newest release.
     channel: str
     dockerfile_path: str
     # The home directory that the image bakes in.
     home: str
     # The file that the launches which build this image lock.
     lock_path: str
+    # The file that holds the newest OpenCode release that the launcher read
+    # today, or the failure of the read.
+    latest_version_path: str
     # The `jpenv-container.sh` file of the project, or `None` when the project
     # has none.
     container_script: ContainerScript | None
 
 
+def resolve_install_version(channel, cache_path, today):
+    # A version channel names the release that it installs. The `latest`
+    # channel takes the newest release of the changelog. The launcher reads
+    # the changelog at most once a day, so a launch does not depend on the
+    # network when the result of the day is already known. Returns `None` when
+    # the launcher cannot learn the newest release.
+    if channel != DEFAULT_OPENCODE_VERSION:
+        return channel
+    checked, version = read_latest_version_cache(cache_path, today)
+    if checked:
+        return version
+    log("Reading the OpenCode changelog for the newest version...")
+    version = fetch_latest_opencode_version()
+    write_latest_version_cache(cache_path, today, version)
+    return version
+
+
+def fetch_latest_opencode_version():
+    # Returns the newest version in the OpenCode changelog, or `None` when the
+    # launcher cannot read it. The changelog lists the newest release first,
+    # as a `## v<version>` heading.
+    try:
+        with urllib.request.urlopen(
+            OPENCODE_CHANGELOG_URL, timeout=CHANGELOG_TIMEOUT_SECONDS
+        ) as response:
+            text = response.read().decode("utf-8", "replace")
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        log(f"Warning: cannot read the OpenCode changelog: {error}")
+        return None
+    match = re.search(r"^##\s+v?(\d+\.\d+\.\d+)\b", text, re.MULTILINE)
+    if match is None:
+        log("Warning: the OpenCode changelog names no release")
+        return None
+    return match.group(1)
+
+
+def read_latest_version_cache(cache_path, today):
+    # Returns `(checked, version)`. `checked` is true when the cache holds the
+    # result of today. `version` is `None` when the launcher read the
+    # changelog today and failed.
+    try:
+        content = read_text(cache_path)
+    except FileNotFoundError:
+        return False, None
+    except OSError as error:
+        log(f"Warning: cannot read {cache_path}: {error}")
+        return False, None
+    try:
+        cache = json.loads(content)
+    except ValueError:
+        log(f"Warning: {cache_path} is not valid JSON, ignoring it")
+        return False, None
+    if not isinstance(cache, dict):
+        return False, None
+    if cache.get("date") != f"{today:%Y-%m-%d}":
+        return False, None
+    version = cache.get("version")
+    if version is None:
+        return True, None
+    if not isinstance(version, str):
+        return False, None
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        return False, None
+    return True, version
+
+
+def write_latest_version_cache(cache_path, today, version):
+    # Writes the result of today, so the launches of the rest of the day skip
+    # the network. `version` is `None` when the read failed, so a failure also
+    # lasts for the rest of the day. The file goes through a temporary file
+    # and a rename, so a reader never sees half a file.
+    content = json.dumps({"date": f"{today:%Y-%m-%d}", "version": version})
+    directory = os.path.dirname(cache_path)
+    try:
+        descriptor, temp_path = tempfile.mkstemp(
+            prefix=".latest-version-", dir=directory
+        )
+    except OSError as error:
+        log(f"Warning: cannot write {cache_path}: {error}")
+        return
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(content + "\n")
+        os.replace(temp_path, cache_path)
+    except OSError as error:
+        log(f"Warning: cannot write {cache_path}: {error}")
+        with contextlib.suppress(OSError):
+            os.unlink(temp_path)
+
+
 def ensure_image(options, image_spec):
-    # Two launches on a new day would both see a stale image and both build
-    # it. The lock makes them take turns, and the second one then inspects
-    # the image that the first one built. The inspection runs inside the lock
-    # for that reason.
+    # Two launches that find a new release would both build it. The lock makes
+    # them take turns, and the second one then inspects the image that the
+    # first one built. The inspection runs inside the lock for that reason.
     with file_lock(
         image_spec.lock_path,
         f"Waiting for another launch that builds '{image_spec.name}'...",
@@ -2007,11 +2122,13 @@ def ensure_image(options, image_spec):
 
 
 def ensure_image_locked(options, image_spec):
-    # The local date, so that a new day starts when it starts for the user,
-    # and the message that names the day matches the clock on the wall.
+    # The local date, so that a new day starts when it starts for the user.
     today = datetime.date.today()
 
     image_info = get_image_info(image_spec.name)
+    install_version = resolve_install_version(
+        image_spec.channel, image_spec.latest_version_path, today
+    )
 
     if options.no_rebuild:
         if image_info is None:
@@ -2026,8 +2143,7 @@ def ensure_image_locked(options, image_spec):
             image_info,
             None,
             image_spec.container_script,
-            today,
-            image_spec.channel,
+            install_version,
         )
         if rebuild_reason:
             log(
@@ -2047,8 +2163,7 @@ def ensure_image_locked(options, image_spec):
         image_info,
         dockerfile,
         image_spec.container_script,
-        today,
-        image_spec.channel,
+        install_version,
     )
 
     if rebuild_reason is None:
@@ -2060,13 +2175,15 @@ def ensure_image_locked(options, image_spec):
     # A missing Dockerfile is a build failure like any other. See
     # `read_dockerfile` for the warning that names the cause.
     #
-    # The build busts its cache with the date of the day, so a cached build on
-    # the same day reuses every layer and installs the same release again. A
-    # forced rebuild is a request for a new image, so it runs without cache.
+    # A forced rebuild is a request for a new image, so it runs without cache.
     if dockerfile is None:
         failure = "no Dockerfile to build from"
     elif build_image(
-        image_spec, dockerfile, today, use_cache=not options.force_rebuild
+        image_spec,
+        dockerfile,
+        today,
+        install_version,
+        use_cache=not options.force_rebuild,
     ):
         return
     else:
@@ -2082,23 +2199,16 @@ def ensure_image_locked(options, image_spec):
 
 
 def get_rebuild_reason(
-    options, image_info, dockerfile, container_script, today, channel
+    options, image_info, dockerfile, container_script, install_version
 ):
     if options.force_rebuild:
         return "--force-rebuild specified"
     if image_info is None:
         return "image does not exist"
     # An image without the label did not come from this script, so its
-    # content is unknown, and a pinned version does not spare it.
+    # content is unknown.
     if not image_info.build_date:
         return "image has no build date label"
-    if image_info.build_date != f"{today:%Y-%m-%d}" and not is_pinned_version(
-        channel
-    ):
-        return (
-            f"image is from {image_info.build_date}, "
-            f"today is {today:%Y-%m-%d}"
-        )
     if dockerfile is not None and image_info.dockerfile_digest != (
         dockerfile.digest
     ):
@@ -2108,14 +2218,16 @@ def get_rebuild_reason(
     script_digest = "" if container_script is None else container_script.digest
     if image_info.container_script_digest != script_digest:
         return f"{CONTAINER_SCRIPT_NAME} changed since last build"
+    if (
+        install_version is not None
+        and image_info.opencode_version != install_version
+    ):
+        current_version = image_info.opencode_version or "unknown"
+        return (
+            f"OpenCode version changed from {current_version} "
+            f"to {install_version}"
+        )
     return None
-
-
-def is_pinned_version(channel):
-    # `latest` moves, so an image from another day can hold an older release.
-    # A version number names one release, and a rebuild would install the same
-    # binary again.
-    return re.fullmatch(r"\d+\.\d+\.\d+", channel) is not None
 
 
 @dataclass
@@ -2143,11 +2255,12 @@ class ImageInfo:
     # Every field comes from a label that `build_image` stamps, and every one
     # is empty for an image that no build of this script labeled, such as one
     # that came in through `docker load`. The build date is a `YYYY-MM-DD`
-    # string, so that it compares with the date of today without a zone. The
-    # digest of the script is empty for an image without a script, too.
+    # string. The digest of the script is empty for an image without a
+    # script, too. The OpenCode version is the release that the image holds.
     build_date: str
     dockerfile_digest: str
     container_script_digest: str
+    opencode_version: str
 
 
 def get_image_info(docker_image_name):
@@ -2171,19 +2284,22 @@ def get_image_info(docker_image_name):
             "--format",
             f'{{{{index .Config.Labels "{BUILD_DATE_LABEL}"}}}}\t'
             f'{{{{index .Config.Labels "{DOCKERFILE_DIGEST_LABEL}"}}}}\t'
-            f'{{{{index .Config.Labels "{CONTAINER_SCRIPT_DIGEST_LABEL}"}}}}',
+            f'{{{{index .Config.Labels "{CONTAINER_SCRIPT_DIGEST_LABEL}"}}}}\t'
+            f'{{{{index .Config.Labels "{OPENCODE_VERSION_LABEL}"}}}}',
         ],
         "docker image inspect failed",
     )
 
     # The template prints an empty string for a label that the image does not
     # have, so a field comes out empty in that case.
-    build_date, _, digests = output.rstrip("\n").partition("\t")
-    dockerfile_digest, _, container_script_digest = digests.partition("\t")
+    build_date, _, fields = output.rstrip("\n").partition("\t")
+    dockerfile_digest, _, fields = fields.partition("\t")
+    container_script_digest, _, opencode_version = fields.partition("\t")
     return ImageInfo(
         build_date=build_date,
         dockerfile_digest=dockerfile_digest,
         container_script_digest=container_script_digest,
+        opencode_version=opencode_version,
     )
 
 
@@ -2197,14 +2313,22 @@ def image_exists(docker_image_name):
     return bool(output.strip())
 
 
-def build_image(image_spec, dockerfile, today, *, use_cache):
+def build_image(
+    image_spec, dockerfile, today, install_version, *, use_cache
+):
     log("Building Docker image...")
+    # Without a version from the changelog, the installer takes the release
+    # that is current at build time. The label then names the channel, and the
+    # next read of the changelog rebuilds the image with the exact release.
+    install_version = install_version or image_spec.channel
 
     build_args = [
         "--label",
         f"{DOCKERFILE_DIGEST_LABEL}={dockerfile.digest}",
         "--label",
         f"{BUILD_DATE_LABEL}={today:%Y-%m-%d}",
+        "--label",
+        f"{OPENCODE_VERSION_LABEL}={install_version}",
         "--build-arg",
         f"UID={os.getuid()}",
         "--build-arg",
@@ -2215,8 +2339,8 @@ def build_image(image_spec, dockerfile, today, *, use_cache):
         f"BUILD_DATE={today:%Y-%m-%d}",
     ]
 
-    log(f"Installing OpenCode version '{image_spec.channel}'...")
-    build_args += ["--build-arg", f"OPENCODE_VERSION={image_spec.channel}"]
+    log(f"Installing OpenCode version '{install_version}'...")
+    build_args += ["--build-arg", f"OPENCODE_VERSION={install_version}"]
 
     container_script = image_spec.container_script
     if container_script is not None:
