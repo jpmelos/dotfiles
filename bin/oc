@@ -42,9 +42,6 @@
 # /   --no-rebuild      Skip rebuilding image even if outdated
 # /   --allow-stale     If build fails, use existing image (fatal if none
 # /                     exists)
-# /   --no-docker-socket
-# /                     Do not mount the host Docker socket into the
-# /                     container
 # /   --add-volume <path>[:rw] | <source>:<target>[:rw]
 # /                     Mount an extra host directory into the container.
 # /                     Repeat the option for each directory. A single path
@@ -261,8 +258,6 @@
 # /                      organization directories, where the container can
 # /                      read it. Otherwise the container does not get it,
 # /                      and a warning says so.
-# /   DOCKER_HOST        The daemon of the host. A Unix socket is mounted
-# /                      into the container. See `Security`.
 # /   TZ                 The time zone of the container. Without it, the
 # /                      launcher reads the zone from `/etc/localtime` or
 # /                      `/etc/timezone`, and leaves it unset when neither
@@ -272,14 +267,6 @@
 # / Security:
 # /   The container runs read-only, with an explicit list of mounts. This
 # /   limits mistakes. It is not a security boundary.
-# /
-# /   By default the host Docker socket is mounted and the container
-# /   joins the group of the socket file, and on macOS also group 0,
-# /   which owns the socket inside the Docker Desktop virtual machine.
-# /   Any process in the container can then start a privileged container
-# /   and take control of the host. Use `--no-docker-socket` for
-# /   repositories that you do not trust. Docker is then unavailable
-# /   inside the container.
 # /
 # /   The dotfiles repository holds the scripts that the agent calls and
 # /   the `.config/opencode` directory, the origin. Every run copies the
@@ -311,15 +298,14 @@
 # /   When the project is one of the dotfiles repositories, the agent can
 # /   edit the scripts that run on the host, such as `bin/oc`, `bin/jc`,
 # /   `bin/list_project_dirs`, and `bin/pane-state-sync`. The next launch
-# /   runs that code as you. `--no-docker-socket` does not close this
-# /   path. Run an agent on a dotfiles repository only when you trust it.
+# /   runs that code as you. Run an agent on a dotfiles repository only when
+# /   you trust it.
 # /
 # /   The host task daemon runs its allowlisted programs on the Mac with
 # /   your credentials, outside of the container. The allowlist is a file
 # /   in the dotfiles repository, so a session in that repository can
-# /   change it. `--no-docker-socket` does not close this path. Check the
-# /   allowlist before you launch an agent on a repository that you do not
-# /   trust.
+# /   change it. Check the allowlist before you launch an agent on a
+# /   repository that you do not trust.
 # /
 # /   The `~/devel` mount is read-write, and file tools may reach all of
 # /   it, so the agent can edit every repository that the container sees
@@ -329,9 +315,8 @@
 # /   read-write. Move a repository that the agent must not touch out
 # /   of `~/devel`. A hidden organization directory stays hidden only
 # /   below `~/devel`. An `--add-volume` mount can expose it at another
-# /   path, and the Docker socket exposes the whole host. Each
-# /   `--add-volume` mount exposes one more host directory to the agent.
-# /   The mount is read-only unless it ends in `:rw`. The launcher
+# /   path. Each `--add-volume` mount exposes one more host directory to the
+# /   agent. The mount is read-only unless it ends in `:rw`. The launcher
 # /   mounts the resolved source. It refuses a source that is a link. It
 # /   refuses a source that is not a directory that you own. It refuses
 # /   a target that overlaps a fixed mount or a system path. It refuses
@@ -344,8 +329,8 @@
 # /   A cloned repository can commit one, and the agent can write one
 # /   into any project under `~/devel`. The script cannot reach the
 # /   host, but it controls the image that the agent of that project
-# /   runs in. `--no-docker-socket` does not change that. Read the file
-# /   before you launch on a repository that you do not trust.
+# /   runs in. Read the file before you launch on a repository that you do
+# /   not trust.
 # /
 # /   Each container gets its own `/tmp` directory. The launcher
 # /   mounts the host directory `/tmp/<container>` at `/tmp`.
@@ -435,7 +420,6 @@ FLAG_OPTIONS = {
     "--force-rebuild": "force_rebuild",
     "--no-rebuild": "no_rebuild",
     "--allow-stale": "allow_stale",
-    "--no-docker-socket": "no_docker_socket",
     "--verbose": "verbose",
 }
 DEFAULT_OPENCODE_VERSION = "latest"
@@ -495,7 +479,6 @@ RESERVED_ENV_VARS = frozenset(
         "OPENCODE_CONFIG_PROJECT_DISABLE",
         "OPENCODE_DB",
         "COLORTERM",
-        "DOCKER_HOST",
         "FORCE_COLOR",
         "HOME",
         "LANG",
@@ -727,7 +710,6 @@ def main():
         docker_image_name=image_spec.name,
         container_name=container_name,
         harness_print_mode=options.harness_print_mode,
-        no_docker_socket=options.no_docker_socket,
         hidden_dirs=hidden_dirs,
         extra_volumes=extra_volumes,
     )
@@ -1168,7 +1150,6 @@ class Options:
     force_rebuild: bool = False
     no_rebuild: bool = False
     allow_stale: bool = False
-    no_docker_socket: bool = False
     verbose: bool = False
     harness_print_mode: bool = False
     harness_args: list[str] = field(default_factory=list)
@@ -2550,7 +2531,6 @@ class RunConfig:
     docker_image_name: str
     container_name: str
     harness_print_mode: bool
-    no_docker_socket: bool
     # The organization directories that the container does not show.
     hidden_dirs: list
     # Checked `--add-volume` mounts, in the order given.
@@ -2589,13 +2569,6 @@ def build_run_command(harness_args, run_config):
         *run_config.env_args,
     ]
 
-    # The socket gives the container control of the host, so
-    # `--no-docker-socket` turns it off.
-    if run_config.no_docker_socket:
-        log("Docker socket not mounted (--no-docker-socket)")
-    else:
-        run_command += docker_socket_args(home)
-
     run_command += [
         # The image we just built.
         run_config.docker_image_name,
@@ -2618,8 +2591,7 @@ def container_args(run_config):
         # The container user is not root, so its processes hold no capability
         # to begin with. An empty bounding set keeps a set-user-ID binary from
         # gaining one, and `no-new-privileges` keeps such a binary from
-        # gaining anything at all. With the Docker socket mounted, neither
-        # matters, as the `Security` section of the help says.
+        # gaining anything at all.
         "--cap-drop",
         "ALL",
         "--security-opt",
@@ -3081,7 +3053,6 @@ def check_add_volume_target(spec, target, paths, profile_paths):
         os.path.normpath(profile_paths.container_tmp_dir),
         os.path.normpath(profile_paths.container_pane_states_dir),
         os.path.normpath(f"/run/user/{os.getuid()}"),
-        os.path.normpath("/var/run/docker.sock"),
     ]
     for binary in AGENT_BINARIES:
         reserved_targets.append(os.path.normpath(f"/usr/local/bin/{binary}"))
@@ -3302,71 +3273,6 @@ def container_env_args(env_values, env_map):
         docker_env_values[container_name] = value
         args += ["--env", container_name]
     return args, docker_env_values
-
-
-def docker_socket_args(home):
-    # Returns the `docker run` arguments that give the container access to the
-    # host Docker socket, or an empty list when no socket is found. A rootless
-    # daemon listens where `DOCKER_HOST` points, so that path comes first. A
-    # `DOCKER_HOST` that is not a Unix socket names a daemon that a mount
-    # cannot reach, and a local socket would give the container another
-    # daemon than the one that built the image, so the container gets none.
-    candidates = []
-    docker_host = os.environ.get("DOCKER_HOST", "")
-    if docker_host and not docker_host.startswith("unix://"):
-        log(
-            f"Warning: DOCKER_HOST is {docker_host}, not a Unix "
-            "socket. Docker "
-            "will not be available inside the container"
-        )
-        return []
-    if docker_host:
-        socket_path = docker_host[len("unix://") :]
-        if socket_path:
-            candidates.append(socket_path)
-    candidates += [f"{home}/.docker/run/docker.sock", "/var/run/docker.sock"]
-    for candidate in candidates:
-        socket_info = stat_socket(candidate)
-        if socket_info is None:
-            continue
-        # The group of the socket file grants access to the socket of a Linux
-        # daemon, which belongs to the `docker` group. Docker Desktop owns the
-        # socket as root inside its virtual machine, and the group of the file
-        # on the macOS side says nothing about that, so group 0 is added there.
-        # A Linux socket that belongs to group 0 needs it as well. Without the
-        # socket, the container holds neither privilege.
-        group_ids = {socket_info.st_gid}
-        if sys.platform == "darwin":
-            group_ids.add(0)
-        args = []
-        for group_id in sorted(group_ids):
-            args += ["--group-add", str(group_id)]
-        args += [
-            "--volume",
-            f"{candidate}:/var/run/docker.sock",
-            "--env",
-            "DOCKER_HOST=unix:///var/run/docker.sock",
-        ]
-        return args
-
-    log(
-        "Warning: Docker socket not found, Docker will not "
-        "be available inside "
-        "the container"
-    )
-    return []
-
-
-def stat_socket(path):
-    # Returns the stat result of the socket, or `None` when the path is not a
-    # socket or cannot be read.
-    try:
-        info = os.stat(path)
-    except OSError:
-        return None
-    if not stat.S_ISSOCK(info.st_mode):
-        return None
-    return info
 
 
 def stdin_is_tty():

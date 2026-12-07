@@ -9,7 +9,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         # Enable TLS certificate verification for curl, git, etc.
         ca-certificates \
-        # Download installers (Node.js, Docker, OpenCode).
+        # Download installers (Node.js and OpenCode).
         curl \
         # Accurate times in logs. Need to pass `TZ` into the
         # container.
@@ -48,26 +48,6 @@ RUN dpkg-divert --local --no-rename --divert /usr/bin/sh.distrib \
 # project and for tools that expect it).
 RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash && \
     apt-get install -y nodejs && \
-    rm -rf /var/lib/apt/lists/*
-
-# Add Docker's official GPG key and repository.
-RUN install -m 0755 -d /etc/apt/keyrings && \
-    curl -fsSL https://download.docker.com/linux/debian/gpg \
-        -o /etc/apt/keyrings/docker.asc && \
-    chmod a+r /etc/apt/keyrings/docker.asc && \
-    cat > /etc/apt/sources.list.d/docker.sources <<EOF
-Types: deb
-URIs: https://download.docker.com/linux/debian
-Suites: $(. /etc/os-release && echo "$VERSION_CODENAME")
-Components: stable
-Signed-By: /etc/apt/keyrings/docker.asc
-EOF
-
-# Install Docker CLI.
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
-        docker-ce-cli \
-        docker-compose-plugin && \
     rm -rf /var/lib/apt/lists/*
 
 # Install `agent-browser`.
