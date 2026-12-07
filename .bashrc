@@ -318,8 +318,10 @@ if [ "$(uname -s)" != "Darwin" ]; then
 fi
 
 # Commands that `j` falls back to when the project has no `jpenv-bin` command
-# with the requested name.
+# with the requested name. The variable is exported so that `j` finds the same
+# default in the host task commands.
 JPENV_BIN_DEFAULT_DIR="$HOME/devel/dotfiles/jpenv-bin-default"
+export JPENV_BIN_DEFAULT_DIR
 
 # Run a `jpenv-bin` command of the project, or a default one when the project
 # has none with that name. With `--default` before the command name, skip the
@@ -414,6 +416,10 @@ j() {
 
     "$command_path" "$@"
 }
+
+# The host task commands run in a child Bash process, so the function must be
+# exported for them to call it.
+export -f j
 
 # Run a default `jpenv-bin` command, even when the project has one with the
 # same name.

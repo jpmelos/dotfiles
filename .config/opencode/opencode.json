@@ -59,26 +59,6 @@
     },
     {
       "action": "shell",
-      "resource": "./jpenv-bin/lint",
-      "effect": "allow"
-    },
-    {
-      "action": "shell",
-      "resource": "./jpenv-bin/lint *",
-      "effect": "allow"
-    },
-    {
-      "action": "shell",
-      "resource": "./jpenv-bin/tests",
-      "effect": "allow"
-    },
-    {
-      "action": "shell",
-      "resource": "./jpenv-bin/tests *",
-      "effect": "allow"
-    },
-    {
-      "action": "shell",
       "resource": "agent-browser",
       "effect": "allow"
     },
@@ -110,6 +90,26 @@
     {
       "action": "shell",
       "resource": "ai_git_restore",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "ai_lint",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "ai_lint *",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "ai_tests",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "ai_tests *",
       "effect": "allow"
     },
     {

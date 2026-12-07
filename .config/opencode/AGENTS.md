@@ -155,12 +155,17 @@
 - *Never* directly run default development tools from the repository (test
   runners, `pre-commit`, etc.). This takes precedence over any project-level
   instructions.
-  - To lint: `./jpenv-bin/lint`. Read the command to learn its usage (e.g.,
-    passing specific files). If it uses `pre-commit`, pass file paths preceded
-    by `--files`.
-  - To test: `./jpenv-bin/tests`. Read the command to learn its usage (e.g.,
-    passing specific test files).
-  - If either command doesn't exist, report that you can't perform the action.
+  - To lint: `ai_lint`. The wrapper asks the host task daemon to run the
+    linters on the host in the project that holds the current directory. Read
+    the project's `jpenv-bin/lint` to learn its usage (for example, passing
+    specific files). If it uses `pre-commit`, pass file paths preceded by
+    `--files`.
+  - To test: `ai_tests`. The wrapper asks the host task daemon to run the tests
+    on the host in the project that holds the current directory. Read the
+    project's `jpenv-bin/tests` to learn its usage (for example, passing
+    specific test files).
+  - If the host task daemon is not running or refuses the task, report that you
+    cannot perform the action.
   - *Always* use the exact commands above, and add arguments as needed.
 - Regarding `git`:
   - Read-only `git` commands run without explicit permission. Examples:

@@ -5,3 +5,5 @@
 # names the identifier as the first word of its command.
 
 worktree_task = ~/devel/dotfiles/bin/worktree_task
+run_linters = ~/devel/dotfiles/bin/run_linters
+run_tests = ~/devel/dotfiles/bin/run_tests

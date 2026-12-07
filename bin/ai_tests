@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
+
+#/ Run the tests of the project on the host.
+#/
+#/ Usage:
+#/   ai_tests [arguments...]
+#/
+#/ The command sends a `run_tests` task to the host task daemon and prints the
+#/ output of the task. The daemon runs `j tests` in the project root.
+
+ai_host_run_command --timeout 3600 -- run_tests "$@"

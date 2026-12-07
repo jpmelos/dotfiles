@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
+
+#/ Run the tests of the project on the host.
+#/
+#/ Usage:
+#/   run_tests [arguments...]
+#/
+#/ The command runs `j tests` in the project that holds the current directory.
+#/ It is the host side of the `run_tests` task of the host task daemon.
+
+cd "$(git rev-parse --show-toplevel)"
+j tests "$@"

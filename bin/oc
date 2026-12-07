@@ -389,6 +389,13 @@
 # /   the container mounts the folder at the same path. The variable
 # /   `AI_HOST_TASKS_DIR` names that path. The allowlist is
 # /   `~/devel/dotfiles/.config/ai-host-daemon/allowed-commands`.
+# /
+# /   The same daemon runs the linter and the tests of a project. The
+# /   container holds the `ai_lint` and `ai_tests` wrappers, which write the
+# /   task through `ai_host_run_command`. The allowlist names the
+# /   `run_linters` and `run_tests` commands, which run `j lint` and
+# /   `j tests` in the project root. The host has the Docker engine that the
+# /   tests can use.
 
 import contextlib
 import datetime
@@ -541,6 +548,8 @@ AGENT_BINARIES = (
     "ai_git_new_branch",
     "ai_git_rebase_continue",
     "ai_host_run_command",
+    "ai_lint",
+    "ai_tests",
     "ai_worktree_task",
     "pane-state",
     "chime",
