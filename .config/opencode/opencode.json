@@ -360,5 +360,8 @@
   },
   "websearch": {
     "provider": "exa"
+  },
+  "experimental": {
+    "location_idle_timeout": false
   }
 }
