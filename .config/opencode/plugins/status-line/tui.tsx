@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin/tui"
-import { createSignal, Show } from "solid-js"
+import { createSignal, For, Show } from "solid-js"
 import { onAnimationTick } from "@opentui/solid"
 
 const SCANNER_WIDTH = 8
@@ -24,10 +24,9 @@ export default Plugin.define({
     if (profileName) {
       parts.push(`👤 ${profileName}`)
     }
-    const prefix = parts.join(" ")
     // Without a container or profile there is nothing to show, such as
     // outside a container.
-    if (!prefix) {
+    if (parts.length === 0) {
       return
     }
     // The chat footer sits at the bottom right edge of the prompt box. The
@@ -39,7 +38,7 @@ export default Plugin.define({
       append: "prompt.footer",
       render: (props) => (
         <Show when={props.sessionID}>
-          {(sessionID) => <StatusLine context={context} prefix={prefix} sessionID={sessionID()} />}
+          {(sessionID) => <StatusLine context={context} parts={parts} sessionID={sessionID()} />}
         </Show>
       ),
     })
@@ -67,7 +66,7 @@ export default Plugin.define({
           flexShrink={0}
         >
           <TurnMarker context={context} />
-          <StatusLine context={context} prefix={prefix} />
+          <StatusLine context={context} parts={parts} />
         </box>
       ),
     })
@@ -79,15 +78,15 @@ export default Plugin.define({
   },
 })
 
-function StatusLine(props: { context: Plugin.Context; prefix: string; sessionID?: string }) {
+function StatusLine(props: { context: Plugin.Context; parts: string[]; sessionID?: string }) {
   const location = () => {
     if (props.sessionID) {
       return props.context.data.session.get(props.sessionID)?.location
     }
     return props.context.data.location.default()
   }
-  const label = () => {
-    const parts = [props.prefix]
+  const labelParts = () => {
+    const parts = [...props.parts]
     const current = location()
     if (current) {
       parts.push(`📌 ${props.context.ui.format.path(current.directory)}`)
@@ -96,12 +95,20 @@ function StatusLine(props: { context: Plugin.Context; prefix: string; sessionID?
         parts.push(`🌿 ${branch}`)
       }
     }
-    return parts.join(" ")
+    return parts
   }
+  // Put whole items on the next line when the row is too narrow for all of
+  // them. Each line stays aligned to the right edge.
   return (
-    <text fg={props.context.theme.text.muted} wrapMode="none" flexShrink={0}>
-      {label()}
-    </text>
+    <box flexDirection="row" flexWrap="wrap" justifyContent="flex-end" columnGap={1} flexShrink={1} minWidth={0}>
+      <For each={labelParts()}>
+        {(part) => (
+          <text fg={props.context.theme.text.muted} wrapMode="none" flexShrink={1} minWidth={0} truncate>
+            {part}
+          </text>
+        )}
+      </For>
+    </box>
   )
 }
 
