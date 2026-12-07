@@ -169,6 +169,16 @@
     },
     {
       "action": "shell",
+      "resource": "git apply",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git apply *",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
       "resource": "git branch",
       "effect": "allow"
     },
