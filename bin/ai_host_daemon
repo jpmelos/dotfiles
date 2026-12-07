@@ -1371,7 +1371,7 @@ def cmd_run_task(paths, user, task_id):
 
     os.close(slave_fd)
     try:
-        status, stop_reason = watch_task(
+        status, stop_reason, output_bytes = watch_task(
             child_pid,
             master_fd,
             output_fd,
@@ -1393,6 +1393,12 @@ def cmd_run_task(paths, user, task_id):
             os.waitpid(child_pid, 0)
         except ChildProcessError:
             pass
+        output_bytes = 0
+        try:
+            output_bytes = os.fstat(output_fd).st_size
+            os.fsync(output_fd)
+        except OSError:
+            pass
         try:
             os.close(output_fd)
         except OSError:
@@ -1411,13 +1417,21 @@ def cmd_run_task(paths, user, task_id):
                     "the runner stopped before the task ended: "
                     f"{error}"
                 ),
+                "output_bytes": output_bytes,
                 "started_at": started_at,
                 "ended_at": timestamp(),
             },
         )
+    # The result reaches the caller through the shared folder. The output must
+    # be on disk before the result, so that the caller can read every byte that
+    # the result reports.
+    try:
+        os.fsync(output_fd)
+    except OSError:
+        pass
     os.close(output_fd)
     result = build_result(
-        status, stop_reason, timeout, started_at
+        status, stop_reason, timeout, started_at, output_bytes
     )
     return finish_task(paths, task_dir_fd, task_id, result)
 
@@ -1590,7 +1604,8 @@ def watch_task(
 ):
     # Copies the terminal output as it arrives, writes the heartbeat, stops
     # the task at the timeout or the output limit, and returns the wait
-    # status and the reason that the task stopped.
+    # status, the reason that the task stopped, and the number of output
+    # bytes that reached the output file.
     stop_reason = None
     kill_deadline = None
     heartbeat_value = 0
@@ -1618,7 +1633,7 @@ def watch_task(
                 if truncated and stop_reason is None:
                     stop_reason = "output_limit"
                 os.close(master_fd)
-            return status, stop_reason
+            return status, stop_reason, output_bytes
 
         now = time.monotonic()
         if stop_reason is None and now >= deadline:
@@ -1711,8 +1726,15 @@ def signal_group(pid, signal_number):
         pass
 
 
-def build_result(status, stop_reason, timeout, started_at):
-    result = {"ended_at": timestamp()}
+def build_result(
+    status, stop_reason, timeout, started_at, output_bytes
+):
+    # `output_bytes` is the number of bytes that the output file holds, so
+    # that the caller can wait until it reads all of them.
+    result = {
+        "ended_at": timestamp(),
+        "output_bytes": output_bytes,
+    }
     if stop_reason == "timed_out":
         result["status"] = "timed_out"
         result["message"] = (

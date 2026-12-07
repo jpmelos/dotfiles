@@ -17,7 +17,8 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 #/   The exit status of the task, or `128` plus the signal number when a
 #/   signal ended it. `124` for a timeout. `125` when the daemon refused the
 #/   task, when no daemon claimed it, when the task did not start, when the
-#/   output limit stopped it, or when the runner stopped sending heartbeats.
+#/   output limit stopped it, when the runner stopped sending heartbeats, or
+#/   when the task output stays incomplete.
 
 usage_error() {
     echo "Error: $1" >&2
@@ -126,23 +127,20 @@ while [ -e "$task_file" ]; do
 done
 
 printed_bytes=0
+count_file="$(mktemp)"
+trap 'rm -f -- "$count_file"' EXIT
 
-# Print the output that arrived since the last call.
+# Print the output that arrived since the last call. The file is under a
+# mount, so its size can reach this side before its bytes do. The count of the
+# printed bytes, not the file size, moves the position forward.
 print_new_output() {
     [ -f "$output_file" ] || return 0
-    local size
-    size="$(wc -c < "$output_file")"
-    local new_bytes=$((size - printed_bytes))
-    if [ "$new_bytes" -le 0 ]; then
-        return 0
-    fi
-    # `head` stops `tail` when the file grows during the read. The pipeline
-    # signal is not an error here.
     set +o pipefail
-    tail -c "+$((printed_bytes + 1))" "$output_file" \
-        | head -c "$new_bytes"
+    tail -c "+$((printed_bytes + 1))" "$output_file" | tee "$count_file"
     set -o pipefail
-    printed_bytes="$size"
+    local chunk_bytes
+    chunk_bytes="$(wc -c < "$count_file")"
+    printed_bytes=$((printed_bytes + chunk_bytes))
 }
 
 # The runner writes a number that grows every 2 seconds. A number that stays
@@ -150,12 +148,54 @@ print_new_output() {
 # file counts as no change.
 stalled_checks=0
 last_heartbeat=""
+output_bytes_known=false
+output_bytes_text=""
+last_visible_size=""
+stable_checks=0
+incomplete_checks=0
 while true; do
     sleep 1
     print_new_output
     if [ -e "$result_file" ]; then
         print_new_output
-        break
+        if [ "$output_bytes_known" = false ]; then
+            if output_bytes_text="$(jq -r '.output_bytes // empty' \
+                "$result_file" 2> /dev/null)"; then
+                output_bytes_known=true
+            fi
+        fi
+        if [ "$output_bytes_known" = true ]; then
+            if [ -n "$output_bytes_text" ]; then
+                if [ "$printed_bytes" -ge "$output_bytes_text" ]; then
+                    break
+                fi
+            else
+                # An older result holds no byte count. The output cannot grow
+                # after the result, so a size that stays the same is complete.
+                visible_size=0
+                if [ -f "$output_file" ]; then
+                    visible_size="$(wc -c < "$output_file" \
+                        2> /dev/null || echo 0)"
+                fi
+                if [ "$visible_size" = "$last_visible_size" ] \
+                    && [ "$printed_bytes" -ge "$visible_size" ]; then
+                    stable_checks=$((stable_checks + 1))
+                    if [ "$stable_checks" -ge 5 ]; then
+                        break
+                    fi
+                else
+                    stable_checks=0
+                fi
+                last_visible_size="$visible_size"
+            fi
+        fi
+        incomplete_checks=$((incomplete_checks + 1))
+        if [ "$incomplete_checks" -ge 15 ]; then
+            echo "Error: the output of the task stays incomplete." \
+                "Read $output_file." >&2
+            exit 125
+        fi
+        continue
     fi
     heartbeat_number=""
     if [ -f "$heartbeat_file" ]; then
