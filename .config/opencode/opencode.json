@@ -339,17 +339,12 @@
     },
     {
       "action": "edit",
-      "resource": "*/opencode.json",
+      "resource": ".git/**",
       "effect": "deny"
     },
     {
       "action": "edit",
-      "resource": "*/opencode.jsonc",
-      "effect": "deny"
-    },
-    {
-      "action": "edit",
-      "resource": "*/jpenv-bin/**",
+      "resource": "jpenv-bin/**",
       "effect": "deny"
     },
     {
