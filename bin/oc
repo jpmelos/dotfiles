@@ -272,16 +272,16 @@
 # /   the `.config/opencode` directory, the origin. Every run copies the
 # /   origin into `/tmp/<container>/opencode_config`, and the container
 # /   sees that copy at `~/.config/opencode`. When the project is neither
-# /   the dotfiles repository nor the `dotfiles-secret` repository, the
+# /   the dotfiles repository nor the `dotfiles-overlay` repository, the
 # /   container sees each existing one read-only, so the agent cannot change
-# /   the origin or the secrets. When the project is one of the two, both
-# /   stay read-write, because they work together. The launcher refuses to
-# /   start when the path to the origin goes through a link, because a link
-# /   can lead out of the mount of the repository. A link inside the origin
-# /   stays a link with the same target in the copy, so the copy never
-# /   brings a host file from outside of the origin into the container.
-# /   The `learn` skill writes to the origin, so it works only from the
-# /   dotfiles project.
+# /   the origin or the local overlay files. When the project is one of the
+# /   two, both stay read-write, because they work together. The launcher
+# /   refuses to start when the path to the origin goes through a link,
+# /   because a link can lead out of the mount of the repository. A link
+# /   inside the origin stays a link with the same target in the copy, so the
+# /   copy never brings a host file from outside of the origin into the
+# /   container. The `learn` skill writes to the origin, so it works only from
+# /   the dotfiles project.
 # /
 # /   The container is limited to a number of processes and an amount of
 # /   memory, so a runaway subprocess or a browser cannot take the host
@@ -443,10 +443,10 @@ LATEST_VERSION_CACHE_NAME = "opencode-latest-version.json"
 # Name of the file in the project root that the image build runs. The
 # Dockerfile reads it from the build context under the same name.
 CONTAINER_SCRIPT_NAME = "jpenv-container.sh"
-# Name of the private dotfiles repository, a sibling of the dotfiles
+# Name of the overlay dotfiles repository, a sibling of the dotfiles
 # repository. The container sees it read-only when it is present, unless the
 # project is one of the dotfiles repositories.
-SECRET_DOTFILES_DIR_NAME = "dotfiles-secret"
+OVERLAY_DOTFILES_DIR_NAME = "dotfiles-overlay"
 # Prefix of the host directory, right below `/tmp`, where the `pane-state` and
 # `chime` scripts write and `pane-state-sync` reads. The user name follows the
 # prefix. See the `tmux` section of the help for why the directory is there.
@@ -813,11 +813,11 @@ class HostPaths:
     # the origin of the OpenCode configuration.
     dotfiles_dir: str
     resolved_dotfiles_dir: str
-    # The private dotfiles repository, when it exists. It holds secrets that
-    # the container sees read-only unless the project is one of the dotfiles
-    # repositories.
-    secret_dotfiles_dir: str | None
-    resolved_secret_dotfiles_dir: str | None
+    # The overlay dotfiles repository, when it exists. It holds the local
+    # per-project files that the container sees read-only unless the project
+    # is one of the dotfiles repositories.
+    overlay_dotfiles_dir: str | None
+    resolved_overlay_dotfiles_dir: str | None
     # The directory that every launch copies into the per-run `/tmp`
     # directory.
     origin_dir: str
@@ -854,17 +854,17 @@ def resolve_host_paths():
     dotfiles_dir = os.path.join(devel_dir, "dotfiles")
     resolved_dotfiles_dir = os.path.realpath(dotfiles_dir)
 
-    # The private dotfiles repository is a sibling of the dotfiles
+    # The overlay dotfiles repository is a sibling of the dotfiles
     # repository. The container sees it through its own mount, so a link could
     # lead out of that mount. A missing directory means no such repository.
-    secret_dotfiles_dir = os.path.join(devel_dir, SECRET_DOTFILES_DIR_NAME)
-    if os.path.islink(secret_dotfiles_dir):
-        die(f"{secret_dotfiles_dir} is a link, expected a real directory")
-    if os.path.isdir(secret_dotfiles_dir):
-        resolved_secret_dotfiles_dir = os.path.realpath(secret_dotfiles_dir)
+    overlay_dotfiles_dir = os.path.join(devel_dir, OVERLAY_DOTFILES_DIR_NAME)
+    if os.path.islink(overlay_dotfiles_dir):
+        die(f"{overlay_dotfiles_dir} is a link, expected a real directory")
+    if os.path.isdir(overlay_dotfiles_dir):
+        resolved_overlay_dotfiles_dir = os.path.realpath(overlay_dotfiles_dir)
     else:
-        secret_dotfiles_dir = None
-        resolved_secret_dotfiles_dir = None
+        overlay_dotfiles_dir = None
+        resolved_overlay_dotfiles_dir = None
 
     # A link below the dotfiles repository could take the origin out of the
     # mount of the repository.
@@ -884,8 +884,8 @@ def resolve_host_paths():
         resolved_devel_dir=resolved_devel_dir,
         dotfiles_dir=dotfiles_dir,
         resolved_dotfiles_dir=resolved_dotfiles_dir,
-        secret_dotfiles_dir=secret_dotfiles_dir,
-        resolved_secret_dotfiles_dir=resolved_secret_dotfiles_dir,
+        overlay_dotfiles_dir=overlay_dotfiles_dir,
+        resolved_overlay_dotfiles_dir=resolved_overlay_dotfiles_dir,
         origin_dir=origin_dir,
         dockerfile_path=os.path.join(
             dotfiles_dir, "references", "ai_containers", "Dockerfile_oc"
@@ -2688,9 +2688,9 @@ def read_only_repo_dirs(paths):
     # Returns the `(path, resolved_path)` pairs of the repositories that the
     # container sees read-only unless the project is one of them.
     repos = [(paths.dotfiles_dir, paths.resolved_dotfiles_dir)]
-    if paths.secret_dotfiles_dir is not None:
+    if paths.overlay_dotfiles_dir is not None:
         repos.append(
-            (paths.secret_dotfiles_dir, paths.resolved_secret_dotfiles_dir)
+            (paths.overlay_dotfiles_dir, paths.resolved_overlay_dotfiles_dir)
         )
     return repos
 
@@ -2701,7 +2701,7 @@ def is_dotfiles_project(paths, project_root):
     # read-write.
     return project_root is not None and project_root in {
         paths.dotfiles_dir,
-        paths.secret_dotfiles_dir,
+        paths.overlay_dotfiles_dir,
     }
 
 
@@ -2717,13 +2717,13 @@ def devel_mount_args(run_config):
     ]
 
     # The dotfiles repository is the source of the agent scripts and of the
-    # `.config/opencode` directory that every run copies, and the private
-    # dotfiles repository holds secrets. Mount each one read-only over the
-    # `~/devel` mount, so the agent cannot change what the next run installs
-    # or the secrets. Docker applies the deeper mount last, so the read-only
-    # one wins. A run that starts in either repository keeps both read-write,
-    # because the two work together. The launcher refuses a link at either
-    # path, so the unresolved paths compare.
+    # `.config/opencode` directory that every run copies, and the overlay
+    # dotfiles repository holds the local per-project files. Mount each one
+    # read-only over the `~/devel` mount, so the agent cannot change what the
+    # next run installs or the local overlay files. Docker applies the deeper
+    # mount last, so the read-only one wins. A run that starts in either
+    # repository keeps both read-write, because the two work together. The
+    # launcher refuses a link at either path, so the unresolved paths compare.
     if not is_dotfiles_project(paths, run_config.project_root):
         for repo_dir, resolved_repo_dir in read_only_repo_dirs(paths):
             args += ["--volume", f"{resolved_repo_dir}:{repo_dir}:ro"]
