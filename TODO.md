@@ -1,13 +1,4 @@
 - OpenCode or `bin/oc`:
-  - Change fast permissions:
-    - They start with `ask`.
-    - Enabling them means allowing them.
-    - Disabling them means moving them back to `ask`.
-    - If OpenCode asks and the user chooses the option to allow for the rest of
-      the session, the fast permission interfaces shows that permission as
-      enabled. Disabling moves it back to `ask` for that session again.
-    - Make sure OpenCode `ask` doesn't timeout. It just waits for the user
-      input forever.
   - When an AI container starts, only the repository that it is started in is
     writable. Everything else is read-only.
     - Extend this for `dotfiles` and `dotfiles-overlay` as well. Only one of

@@ -12,6 +12,13 @@ type SessionRule = {
   effect: "allow" | "deny" | "ask"
 }
 
+// One saved project permission, as the server stores it.
+type SavedRule = {
+  id: string
+  action: string
+  resource: string
+}
+
 // One entry of the toggle list.
 function isFastPermission(value: unknown): value is FastPermission {
   if (typeof value !== "object" || value === null) return false
@@ -41,6 +48,50 @@ function findRuleIndex(rules: readonly SessionRule[], entry: FastPermission): nu
   return rules.findIndex((rule) => rule.action === entry.action && rule.resource === entry.resource)
 }
 
+// Matches `input` against a permission pattern, with `*` for any text and `?`
+// for one character.
+function matchesPattern(input: string, pattern: string): boolean {
+  const normalized = input.replaceAll("\\", "/")
+  let escaped = pattern
+    .replaceAll("\\", "/")
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, ".*")
+    .replace(/\?/g, ".")
+  if (escaped.endsWith(" .*")) escaped = escaped.slice(0, -3) + "( .*)?"
+  return new RegExp("^" + escaped + "$", "s").test(normalized)
+}
+
+// A saved permission covers an entry when its action and resource patterns
+// match the text of the entry's action and resource.
+function savedCoversEntry(saved: SavedRule, entry: FastPermission): boolean {
+  return matchesPattern(entry.action, saved.action) && matchesPattern(entry.resource, saved.resource)
+}
+
+// Saved project permissions, which OpenCode writes when the user chooses
+// `Always allow` in a permission prompt.
+async function loadSavedRules(context: Plugin.Context, projectID: string): Promise<SavedRule[]> {
+  try {
+    const rows = await context.client.permission.saved.list({ projectID })
+    return rows.map((row) => ({ id: row.id, action: row.action, resource: row.resource }))
+  } catch {
+    return []
+  }
+}
+
+// Removes the saved permissions that cover one entry. A removal that fails
+// leaves the entry allowed, so the caller reports it.
+async function removeSavedRules(context: Plugin.Context, savedRules: readonly SavedRule[]): Promise<boolean> {
+  let removed = true
+  for (const saved of savedRules) {
+    try {
+      await context.client.permission.saved.remove({ id: saved.id })
+    } catch {
+      removed = false
+    }
+  }
+  return removed
+}
+
 // Allows armed before any session exists. They apply to the next session.
 type PendingAllows = {
   list: () => FastPermission[]
@@ -49,16 +100,38 @@ type PendingAllows = {
   clear: () => void
 }
 
-// Adds one allow rule per entry, unless one already allows it.
-function mergeAllows(currentRules: SessionRule[], entries: readonly FastPermission[]): void {
+// Adds one allow rule per entry, unless one already allows it. Returns whether
+// the rules changed.
+function mergeAllows(currentRules: SessionRule[], entries: readonly FastPermission[]): boolean {
+  let changed = false
   for (const entry of entries) {
     const ruleIndex = findRuleIndex(currentRules, entry)
     if (ruleIndex === -1) {
       currentRules.push({ action: entry.action, resource: entry.resource, effect: "allow" })
+      changed = true
     } else if (currentRules[ruleIndex]?.effect !== "allow") {
       currentRules[ruleIndex] = { action: entry.action, resource: entry.resource, effect: "allow" }
+      changed = true
     }
   }
+  return changed
+}
+
+// Adds one ask rule per entry with no rule of its own, and turns a deny rule
+// into ask. Returns whether the rules changed.
+function mergeAsks(currentRules: SessionRule[], entries: readonly FastPermission[]): boolean {
+  let changed = false
+  for (const entry of entries) {
+    const ruleIndex = findRuleIndex(currentRules, entry)
+    if (ruleIndex === -1) {
+      currentRules.push({ action: entry.action, resource: entry.resource, effect: "ask" })
+      changed = true
+    } else if (currentRules[ruleIndex]?.effect === "deny") {
+      currentRules[ruleIndex] = { action: entry.action, resource: entry.resource, effect: "ask" }
+      changed = true
+    }
+  }
+  return changed
 }
 
 // Target the open session, else the active tab, else the latest session.
@@ -77,6 +150,21 @@ async function announce(context: Plugin.Context, sessionID: string, text: string
   } catch {
     // The notice is best-effort. A failure never stops the run.
   }
+}
+
+// An entry counts as enabled when a session rule allows it, or when no session
+// rule denies it and a saved permission covers it. A session `ask` rule lets a
+// saved permission settle the request.
+function isEntryEnabled(
+  rules: readonly SessionRule[],
+  savedRules: readonly SavedRule[],
+  entry: FastPermission,
+): boolean {
+  const ruleIndex = findRuleIndex(rules, entry)
+  const effect = ruleIndex === -1 ? undefined : rules[ruleIndex]?.effect
+  if (effect === "allow") return true
+  if (effect === "deny") return false
+  return savedRules.some((saved) => savedCoversEntry(saved, entry))
 }
 
 // Toggles one entry for the current session.
@@ -110,11 +198,12 @@ async function toggleFastPermission(context: Plugin.Context, pending: PendingAll
     mergeAllows(currentRules, armed)
     pending.clear()
   }
+  mergeAsks(currentRules, entries)
+  const savedRules = await loadSavedRules(context, info.projectID)
   const selected = await context.ui.dialog.select({
     title: "Fast permissions",
     options: entries.map((entry, index) => {
-      const ruleIndex = findRuleIndex(currentRules, entry)
-      const enabled = ruleIndex !== -1 && currentRules[ruleIndex]?.effect === "allow"
+      const enabled = isEntryEnabled(currentRules, savedRules, entry)
       return {
         title: `${enabled ? "🟢" : "🔴"} ${entry.name} (${entry.action}: ${entry.resource})`,
         value: index,
@@ -124,13 +213,12 @@ async function toggleFastPermission(context: Plugin.Context, pending: PendingAll
   if (selected === undefined) return
   const chosen = entries[selected]
   if (chosen === undefined) return
+  const enabled = isEntryEnabled(currentRules, savedRules, chosen)
+  const nextEffect: "allow" | "ask" = enabled ? "ask" : "allow"
   const ruleIndex = findRuleIndex(currentRules, chosen)
-  let nextEffect: "allow" | "deny"
   if (ruleIndex === -1) {
-    nextEffect = "allow"
     currentRules.push({ action: chosen.action, resource: chosen.resource, effect: nextEffect })
   } else {
-    nextEffect = currentRules[ruleIndex]?.effect === "allow" ? "deny" : "allow"
     currentRules[ruleIndex] = { action: chosen.action, resource: chosen.resource, effect: nextEffect }
   }
   try {
@@ -139,7 +227,20 @@ async function toggleFastPermission(context: Plugin.Context, pending: PendingAll
     await announce(context, sessionID, "Session update failed.")
     return
   }
-  await announce(context, sessionID, `${nextEffect === "allow" ? "🟢" : "🔴"} ${rowLabel(chosen)} is now ${nextEffect === "allow" ? "enabled" : "disabled"}.`)
+  const removed =
+    nextEffect === "ask"
+      ? await removeSavedRules(
+          context,
+          savedRules.filter((saved) => savedCoversEntry(saved, chosen)),
+        )
+      : true
+  const savedNotice = removed ? "" : " The saved allow could not be removed, so the tool stays allowed."
+  const state = nextEffect === "allow" ? "enabled" : "disabled, so it asks"
+  await announce(
+    context,
+    sessionID,
+    `${nextEffect === "allow" ? "🟢" : "🔴"} ${rowLabel(chosen)} is now ${state}.${savedNotice}`,
+  )
 }
 
 // Arms one allow for the next session, while none exists yet.
@@ -166,7 +267,7 @@ async function togglePending(context: Plugin.Context, pending: PendingAllows, en
   pending.add(chosen)
 }
 
-// Disables every enabled entry for the current session.
+// Moves every enabled entry for the current session back to `ask`.
 async function disableAllFastPermissions(context: Plugin.Context, pending: PendingAllows): Promise<void> {
   const sessionID = currentSessionID(context)
   let entries: FastPermission[]
@@ -195,7 +296,9 @@ async function disableAllFastPermissions(context: Plugin.Context, pending: Pendi
   }
   const currentRules: SessionRule[] = [...(info.permissions ?? [])]
   pending.clear()
-  const enabled = entries.filter((entry) => isRuleEnabled(currentRules, entry))
+  mergeAsks(currentRules, entries)
+  const savedRules = await loadSavedRules(context, info.projectID)
+  const enabled = entries.filter((entry) => isEntryEnabled(currentRules, savedRules, entry))
   const disabled: FastPermission[] = [...enabled]
   for (const entry of armed) {
     const known = disabled.some((item) => item.action === entry.action && item.resource === entry.resource)
@@ -205,28 +308,25 @@ async function disableAllFastPermissions(context: Plugin.Context, pending: Pendi
     await announce(context, sessionID, "No fast permissions enabled.")
     return
   }
-  if (enabled.length > 0) {
-    for (const entry of enabled) {
-      const ruleIndex = findRuleIndex(currentRules, entry)
-      if (ruleIndex !== -1) {
-        currentRules[ruleIndex] = { action: entry.action, resource: entry.resource, effect: "deny" }
-      }
-    }
-    try {
-      await context.client.session.update({ sessionID, permissions: currentRules })
-    } catch {
-      await announce(context, sessionID, "Session update failed.")
-      return
+  for (const entry of enabled) {
+    const ruleIndex = findRuleIndex(currentRules, entry)
+    if (ruleIndex !== -1) {
+      currentRules[ruleIndex] = { action: entry.action, resource: entry.resource, effect: "ask" }
     }
   }
+  try {
+    await context.client.session.update({ sessionID, permissions: currentRules })
+  } catch {
+    await announce(context, sessionID, "Session update failed.")
+    return
+  }
+  const removed = await removeSavedRules(
+    context,
+    savedRules.filter((saved) => enabled.some((entry) => savedCoversEntry(saved, entry))),
+  )
   const list = disabled.map((entry) => `🔴 ${rowLabel(entry)}`).join(", ")
-  await announce(context, sessionID, `Disabled fast permissions: ${list}.`)
-}
-
-// An entry counts as enabled when its rule allows it.
-function isRuleEnabled(rules: readonly SessionRule[], entry: FastPermission): boolean {
-  const ruleIndex = findRuleIndex(rules, entry)
-  return ruleIndex !== -1 && rules[ruleIndex]?.effect === "allow"
+  const savedNotice = removed ? "" : " Some saved allows could not be removed."
+  await announce(context, sessionID, `Fast permissions now ask: ${list}.${savedNotice}`)
 }
 
 // One row as `<name> (<action>: <resource>)`.
@@ -265,7 +365,8 @@ async function remindForSession(
     }
     if (entries.length === 0) return
     const currentRules: SessionRule[] = [...(info.permissions ?? [])]
-    const enabled = entries.filter((entry) => isRuleEnabled(currentRules, entry))
+    const savedRules = await loadSavedRules(context, info.projectID)
+    const enabled = entries.filter((entry) => isEntryEnabled(currentRules, savedRules, entry))
     if (enabled.length === 0) return
     await announce(context, sessionID, reminderText(enabled))
   } finally {
@@ -273,10 +374,16 @@ async function remindForSession(
   }
 }
 
-// Applies armed allows to a new session, then disarms them.
+// Starts every entry at `ask`, then applies the armed allows to a new session
+// and disarms them.
 async function applyPending(context: Plugin.Context, pending: PendingAllows, sessionID: string): Promise<void> {
+  let entries: FastPermission[]
+  try {
+    entries = await loadFastPermissions()
+  } catch {
+    return
+  }
   const armed = pending.list()
-  if (armed.length === 0) return
   let info
   try {
     info = await context.client.session.get({ sessionID })
@@ -284,13 +391,16 @@ async function applyPending(context: Plugin.Context, pending: PendingAllows, ses
     return
   }
   const currentRules: SessionRule[] = [...(info.permissions ?? [])]
-  mergeAllows(currentRules, armed)
+  const asksChanged = mergeAsks(currentRules, entries)
+  const allowsChanged = mergeAllows(currentRules, armed)
+  if (asksChanged === false && allowsChanged === false) return
   try {
     await context.client.session.update({ sessionID, permissions: currentRules })
   } catch {
-    await announce(context, sessionID, "Pending permissions failed.")
+    if (armed.length > 0) await announce(context, sessionID, "Pending permissions failed.")
     return
   }
+  if (armed.length === 0) return
   pending.clear()
   const list = armed.map((entry) => `🟢 ${rowLabel(entry)}`).join(", ")
   await announce(context, sessionID, `Fast permissions applied: ${list}.`)
@@ -346,7 +456,7 @@ export default Plugin.define({
         {
           id: "jpenv.fast-permissions-disable-all",
           title: "Disable all fast permissions",
-          description: "Disable all enabled permissions from the config list.",
+          description: "Move all enabled permissions from the config list back to ask.",
           slash: { name: "fpd" },
           run: async () => {
             await disableAllFastPermissions(context, pending)

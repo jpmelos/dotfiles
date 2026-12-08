@@ -236,7 +236,9 @@
 # /   origin rule for the same action and resource. The `fast_permissions`
 # /   list of a profile holds the toggle entries of the `/fp` command as
 # /   `name:action:resource` strings. Each entry names an `action` and a
-# /   `resource`.
+# /   `resource`. Every session starts each entry at `ask`. Enabling an
+# /   entry allows it for the session, and disabling it returns the entry
+# /   to `ask`.
 # /
 # /   The origin `AGENTS.md` loads as the global instructions file.
 # /   Project configurations stay disabled
