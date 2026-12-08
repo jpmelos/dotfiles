@@ -1,17 +1,10 @@
 import { Plugin } from "@opencode/plugin/tui"
-import { createSignal, For, Show } from "solid-js"
-import { onAnimationTick } from "@opentui/solid"
+import { createEffect, For, Show } from "solid-js"
+import type { Renderable } from "@opentui/core"
 
-const SCANNER_WIDTH = 8
-const SCANNER_TRAIL = 6
-const SCANNER_HOLD_START = 30
-const SCANNER_HOLD_END = 9
-
-const SCANNER_FRAMES = createScannerFrames()
-
-// Show the container and profile names, the current directory, the Git branch,
-// and the turn state in the footer. The launcher sets the container and profile
-// names.
+// Show the container and profile names, the current directory, and the Git
+// branch on a row below the prompt. The launcher sets the container and
+// profile names.
 export default Plugin.define({
   id: "jpenv.status-line",
   setup: (context) => {
@@ -29,56 +22,125 @@ export default Plugin.define({
     if (parts.length === 0) {
       return
     }
-    // The chat footer sits at the bottom right edge of the prompt box. The
-    // home screen has no session, so the prompt sits in the middle and the
-    // label goes in a footer of its own at the same right edge. Replacing the
-    // whole footer also removes the MCP count, plugin failure count, and
-    // version.
-    const removePrompt = context.ui.slot({
-      append: "prompt.footer",
-      render: (props) => (
-        <Show when={props.sessionID}>
-          {(sessionID) => <StatusLine context={context} parts={parts} sessionID={sessionID()} />}
-        </Show>
-      ),
+    const sessionID = () => {
+      const route = context.ui.router.current()
+      return route.type === "session" ? route.sessionID : undefined
+    }
+    // The label row already holds the directory and the branch, so the footer
+    // hides its own copy of them.
+    const removeFooterLocation = context.ui.slot({
+      append: "prompt.footer.status",
+      render: (props) => <HideFooterLocation context={context} sessionID={props.sessionID} />,
     })
-    // Put the turn marker at the left edge. The spacer keeps the live work
-    // counts and the status label at the right edge.
-    const removePromptStatus = context.ui.slot({
-      replace: "prompt.footer.status",
-      render: (props) => (
-        <Show when={props.sessionID}>
-          <TurnMarker context={context} sessionID={props.sessionID} />
-          <box flexGrow={1} flexShrink={1} minWidth={0} />
-        </Show>
-      ),
-    })
-    const removeHome = context.ui.slot({
-      replace: "home.footer",
+    // The app slot renders below the route, so the label takes the row below
+    // the chat footer. The session route ends with one empty row below the
+    // prompt, and the label takes that row. An empty row follows the label.
+    const removeApp = context.ui.slot({
+      append: "app",
       render: () => (
-        <box
-          width="100%"
-          flexDirection="row"
-          justifyContent="space-between"
-          paddingLeft={2}
-          paddingRight={2}
-          paddingBottom={1}
-          flexShrink={0}
-        >
-          <TurnMarker context={context} />
-          <StatusLine context={context} parts={parts} />
-        </box>
+        <Show when={sessionID()}>
+          {(id) => <SessionStatus context={context} parts={parts} sessionID={id()} />}
+        </Show>
       ),
+    })
+    // The home footer keeps its stock content. The label takes the empty row
+    // below that content, and an empty row follows the label.
+    const removeHome = context.ui.slot({
+      append: "home.footer",
+      render: () => <HomeStatus context={context} parts={parts} />,
     })
     return () => {
-      removePrompt()
-      removePromptStatus()
+      removeFooterLocation()
+      removeApp()
       removeHome()
     }
   },
 })
 
-function StatusLine(props: { context: Plugin.Context; parts: string[]; sessionID?: string }) {
+// The prompt footer shows the directory and the branch together while no turn
+// runs. The label row already shows both, so hide the footer text. The spinner
+// also sits inside a one-column left margin, which goes away so it lines up
+// with the label row.
+function HideFooterLocation(props: { context: Plugin.Context; sessionID?: string }) {
+  let footer: Renderable | undefined
+  createEffect(() => {
+    const sessionID = props.sessionID
+    if (!sessionID) {
+      return
+    }
+    // The prompt swaps the location label for the spinner while a turn runs,
+    // so read the turn state to run again after the swap.
+    props.context.data.session.status(sessionID)
+    queueMicrotask(() => {
+      const row = footer?.parent
+      if (!row) {
+        return
+      }
+      const [status] = row.getChildren()
+      if (status) {
+        clearSpinnerMargin(status)
+      }
+      const label = row.findDescendantById("prompt.footer.location")
+      if (label && !label.isDestroyed) {
+        label.visible = false
+      }
+    })
+  })
+  return <box ref={(node) => (footer = node)} width={0} height={0} flexShrink={0} />
+}
+
+// A spinner renderable is the only one that carries frames. The prompt wraps
+// it in a box with a one-column left margin.
+function clearSpinnerMargin(node: Renderable) {
+  if ("frames" in node) {
+    if (node.parent) {
+      node.parent.marginLeft = 0
+    }
+    return
+  }
+  for (const child of node.getChildren()) {
+    clearSpinnerMargin(child)
+  }
+}
+
+// The label row starts at the prompt left edge plus the session padding.
+const LABEL_INDENT = 2
+
+// The label row takes the empty row that the session route leaves below the
+// prompt. An empty row follows the label.
+function SessionStatus(props: { context: Plugin.Context; parts: string[]; sessionID: string }) {
+  return (
+    <box
+      width="100%"
+      flexDirection="column"
+      flexShrink={0}
+      marginTop={-1}
+      paddingLeft={LABEL_INDENT}
+      paddingRight={1}
+    >
+      <box width="100%" flexDirection="row" flexWrap="wrap" columnGap={1} flexShrink={0}>
+        <StatusParts context={props.context} parts={props.parts} sessionID={props.sessionID} />
+      </box>
+      <box height={1} flexShrink={0} />
+    </box>
+  )
+}
+
+// The home footer keeps the stock MCP count, hints, and version. The label
+// takes the empty row below them, and an empty row follows the label. The
+// label starts at the same left edge as the MCP count.
+function HomeStatus(props: { context: Plugin.Context; parts: string[] }) {
+  return (
+    <box width="100%" flexDirection="column" flexShrink={0} marginTop={-1} paddingLeft={2} paddingRight={2}>
+      <box width="100%" flexDirection="row" flexWrap="wrap" columnGap={1} flexShrink={0}>
+        <StatusParts context={props.context} parts={props.parts} />
+      </box>
+      <box height={1} flexShrink={0} />
+    </box>
+  )
+}
+
+function StatusParts(props: { context: Plugin.Context; parts: string[]; sessionID?: string }) {
   const location = () => {
     if (props.sessionID) {
       return props.context.data.session.get(props.sessionID)?.location
@@ -98,97 +160,14 @@ function StatusLine(props: { context: Plugin.Context; parts: string[]; sessionID
     return parts
   }
   // Put whole items on the next line when the row is too narrow for all of
-  // them. Each line stays aligned to the right edge.
+  // them. An item that is wider than the row wraps inside its own width.
   return (
-    <box flexDirection="row" flexWrap="wrap" justifyContent="flex-end" columnGap={1} flexShrink={1} minWidth={0}>
-      <For each={labelParts()}>
-        {(part) => (
-          <text fg={props.context.theme.text.muted} wrapMode="none" flexShrink={1} minWidth={0} truncate>
-            {part}
-          </text>
-        )}
-      </For>
-    </box>
-  )
-}
-
-function TurnMarker(props: { context: Plugin.Context; sessionID?: string }) {
-  const active = () => {
-    const sessionID = props.sessionID
-    if (!sessionID) return false
-    const root = props.context.data.session.root(sessionID)
-    const members = props.context.data.session.family(root)
-    const waitingForPermission = members.some(
-      (id) => (props.context.data.session.permission.list(id)?.length ?? 0) > 0,
-    )
-    if (waitingForPermission) return false
-    const waitingForForm = members.some((id) => (props.context.data.session.form.list(id)?.length ?? 0) > 0)
-    if (waitingForForm) return false
-    return members.some((id) => props.context.data.session.status(id) === "running")
-  }
-  return (
-    <Show
-      when={active()}
-      fallback={
-        <text fg={props.context.theme.text.muted} flexShrink={0}>
-          ⏸
+    <For each={labelParts()}>
+      {(part) => (
+        <text fg={props.context.theme.text.muted} wrapMode="char" flexShrink={1} minWidth={0}>
+          {part}
         </text>
-      }
-    >
-      <BlockSpinner context={props.context} />
-    </Show>
+      )}
+    </For>
   )
-}
-
-function BlockSpinner(props: { context: Plugin.Context }) {
-  const [frame, setFrame] = createSignal(0)
-  onAnimationTick(
-    () => 40,
-    (_deltaTime, ticks) => setFrame((value) => (value + ticks) % SCANNER_FRAMES.length),
-  )
-  return (
-    <text fg={props.context.theme.hue.interactive[200]} wrapMode="none" flexShrink={0}>
-      {SCANNER_FRAMES[frame()]}
-    </text>
-  )
-}
-
-// Build the same block scanner frames as the chat working spinner.
-function createScannerFrames(): string[] {
-  const totalFrames = SCANNER_WIDTH + SCANNER_HOLD_END + (SCANNER_WIDTH - 1) + SCANNER_HOLD_START
-  return Array.from({ length: totalFrames }, (_, frameIndex) =>
-    Array.from({ length: SCANNER_WIDTH }, (_, charIndex) => {
-      const colorIndex = scannerColorIndex(frameIndex, charIndex)
-      return colorIndex >= 0 && colorIndex < SCANNER_TRAIL ? "■" : "⬝"
-    }).join(""),
-  )
-}
-
-function scannerColorIndex(frameIndex: number, charIndex: number): number {
-  const forwardFrames = SCANNER_WIDTH
-  const backwardFrames = SCANNER_WIDTH - 1
-  let activePosition: number
-  let holding = false
-  let holdProgress = 0
-  let movingForward = true
-  if (frameIndex < forwardFrames) {
-    activePosition = frameIndex
-  } else if (frameIndex < forwardFrames + SCANNER_HOLD_END) {
-    activePosition = SCANNER_WIDTH - 1
-    holding = true
-    holdProgress = frameIndex - forwardFrames
-  } else if (frameIndex < forwardFrames + SCANNER_HOLD_END + backwardFrames) {
-    activePosition = SCANNER_WIDTH - 2 - (frameIndex - forwardFrames - SCANNER_HOLD_END)
-    movingForward = false
-  } else {
-    activePosition = 0
-    holding = true
-    holdProgress = frameIndex - forwardFrames - SCANNER_HOLD_END - backwardFrames
-    movingForward = false
-  }
-  const distance = movingForward ? activePosition - charIndex : charIndex - activePosition
-  if (holding) return distance + holdProgress
-  if (distance > 0 && distance < SCANNER_TRAIL) return distance
-  if (distance === 0) return 0
-  return -1
 }
