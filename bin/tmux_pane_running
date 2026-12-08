@@ -5,6 +5,6 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 # Mark the current tmux pane as running. Call this from inside a pane when the
 # process starts to work again.
 #
-# Usage: running
+# Usage: tmux_pane_running
 
-exec pane-state running
+exec tmux_pane_state running

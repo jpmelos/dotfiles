@@ -8,8 +8,8 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 # `/tmp/tmux-pane-states-<user>`, named after the user. The AI launcher mounts
 # the directory of the host user into its containers at
 # `/run/tmux-pane-states-<user>` and sets the variable, because the container
-# user has another name. The `pane-state-sync` script picks the request up and
-# plays the sound on the host.
+# user has another name. The `tmux_pane_state_sync` script picks the request up
+# and plays the sound on the host.
 #
 # Each user has a directory of their own, so a request of one user never plays
 # on the tmux server of another. The directory sits right below `/tmp`, whose
@@ -26,17 +26,17 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 # purpose. Two sounds on top of each other carry no more information than one.
 #
 # Without `$TMUX_PANE` the script does nothing and exits with success. The
-# pane-state-sync script runs from the tmux status line, so without tmux
+# tmux_pane_state_sync script runs from the tmux status line, so without tmux
 # nothing would ever pick the request up.
 #
-# Usage: chime
+# Usage: tmux_pane_chime
 
 if [ -z "${TMUX_PANE:-}" ]; then
     exit 0
 fi
 
 if [ "$#" -ne 0 ]; then
-    echo "usage: chime" >&2
+    echo "usage: tmux_pane_chime" >&2
     exit 1
 fi
 

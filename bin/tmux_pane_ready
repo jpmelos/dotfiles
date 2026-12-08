@@ -6,7 +6,7 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 # this from inside a pane when the process did its work and can receive more
 # instructions.
 #
-# Usage: ready [--no-chime]
+# Usage: tmux_pane_ready [--no-chime]
 #
 # With `--no-chime` the script sets the state and skips the chime.
 
@@ -15,14 +15,14 @@ for argument in "$@"; do
     case "$argument" in
         --no-chime) no_chime=1 ;;
         *)
-            echo "usage: ready [--no-chime]" >&2
+            echo "usage: tmux_pane_ready [--no-chime]" >&2
             exit 1
             ;;
     esac
 done
 
-pane-state ready
+tmux_pane_state ready
 if [ "$no_chime" -eq 1 ]; then
     exit 0
 fi
-exec chime
+exec tmux_pane_chime

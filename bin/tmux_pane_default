@@ -5,6 +5,6 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 # Mark the current tmux pane as default. Call this from inside a pane when the
 # process that reported its state ends, so the pane loses its color.
 #
-# Usage: default
+# Usage: tmux_pane_default
 
-exec pane-state default
+exec tmux_pane_state default

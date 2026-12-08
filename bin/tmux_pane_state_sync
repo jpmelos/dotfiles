@@ -17,9 +17,9 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 # created. The owner of a directory can rename or replace the entries of other
 # users in it, sticky bit or not.
 #
-# Each state file is named after a pane target and holds one state. The script
-# sets the `@state` pane option of that pane to the state. The `pane-state`
-# script writes these files.
+# Each state file is named after a pane target and holds one state. The
+# `tmux_pane_state` script writes these files. This script sets the `@state`
+# pane option of that pane to the state.
 #
 # The script leaves the state files in place. It reads every file on every run
 # and sets the option again, even when the value did not change. That costs one
@@ -40,7 +40,7 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 # `tmux.conf` runs this script from the status line, so it prints nothing to
 # standard output. Anything printed there ends up in the status line.
 #
-# Usage: pane-state-sync
+# Usage: tmux_pane_state_sync
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 chime_sound="$script_dir/../references/telegram-chime.mp3"
@@ -52,7 +52,8 @@ tmux_dir="${TMUX_PANE_STATES_DIR:-/tmp/tmux-pane-states-$(id -un)}"
 play_sound() {
     local sound_file="$1"
     if [ ! -f "$sound_file" ]; then
-        echo "pane-state-sync: sound file '$sound_file' does not exist." >&2
+        echo "tmux_pane_state_sync: sound file '$sound_file'" \
+            "does not exist." >&2
         return
     fi
     if command -v afplay > /dev/null 2>&1; then
@@ -64,7 +65,8 @@ play_sound() {
         ffplay -nodisp -autoexit -loglevel quiet "$sound_file" \
             < /dev/null > /dev/null 2>&1 &
     else
-        echo "pane-state-sync: no audio player found, chime not played." >&2
+        echo "tmux_pane_state_sync: no audio player found," \
+            "chime not played." >&2
     fi
 }
 
@@ -78,7 +80,7 @@ if rm "$chime_request" 2> /dev/null; then
     play_sound "$chime_sound"
 fi
 
-state_dir="$tmux_dir/pane-state"
+state_dir="$tmux_dir/tmux_pane_state"
 if [ ! -d "$state_dir" ]; then
     exit 0
 fi
@@ -94,7 +96,7 @@ for state_file in "$state_dir"/*; do
     case "$state" in
         running | waiting | ready | default) ;;
         *)
-            echo "pane-state-sync: unknown state '$state'" \
+            echo "tmux_pane_state_sync: unknown state '$state'" \
                 "for pane '$pane'." >&2
             continue
             ;;

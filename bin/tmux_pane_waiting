@@ -5,7 +5,7 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 # Mark the current tmux pane as waiting and play the notification chime. Call
 # this from inside a pane when the process waits for input from the user.
 #
-# Usage: waiting [--no-chime]
+# Usage: tmux_pane_waiting [--no-chime]
 #
 # With `--no-chime` the script sets the state and skips the chime.
 
@@ -14,14 +14,14 @@ for argument in "$@"; do
     case "$argument" in
         --no-chime) no_chime=1 ;;
         *)
-            echo "usage: waiting [--no-chime]" >&2
+            echo "usage: tmux_pane_waiting [--no-chime]" >&2
             exit 1
             ;;
     esac
 done
 
-pane-state waiting
+tmux_pane_state waiting
 if [ "$no_chime" -eq 1 ]; then
     exit 0
 fi
-exec chime
+exec tmux_pane_chime

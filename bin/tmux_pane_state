@@ -8,7 +8,7 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 # `/tmp/tmux-pane-states-<user>`, named after the user. The AI launcher mounts
 # the directory of the host user into its containers at
 # `/run/tmux-pane-states-<user>` and sets the variable, because the
-# container user has another name. The `pane-state-sync` script reads
+# container user has another name. The `tmux_pane_state_sync` script reads
 # the file from there.
 #
 # Each user has a directory of their own. Pane targets such as `%3` repeat
@@ -38,14 +38,14 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 # and not `$TMUX` on purpose. Other programs change their behavior when they
 # see `$TMUX`, so the AI launcher passes only `$TMUX_PANE` into its container.
 #
-# Usage: pane-state <running|waiting|ready|default> [pane]
+# Usage: tmux_pane_state <running|waiting|ready|default> [pane]
 
 if [ -z "${TMUX_PANE:-}" ]; then
     exit 0
 fi
 
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
-    echo "usage: pane-state <running|waiting|ready|default> [pane]" >&2
+    echo "usage: tmux_pane_state <running|waiting|ready|default> [pane]" >&2
     exit 1
 fi
 
@@ -53,7 +53,7 @@ state="$1"
 case "$state" in
     running | waiting | ready | default) ;;
     *)
-        echo "pane-state: unknown state '$state'. Use running, waiting," \
+        echo "tmux_pane_state: unknown state '$state'. Use running, waiting," \
             "ready, or default." >&2
         exit 1
         ;;
@@ -62,13 +62,13 @@ esac
 pane="${2:-$TMUX_PANE}"
 case "$pane" in
     */* | .*)
-        echo "pane-state: pane target '$pane' cannot be a file name." >&2
+        echo "tmux_pane_state: pane target '$pane' cannot be a file name." >&2
         exit 1
         ;;
 esac
 
 tmux_dir="${TMUX_PANE_STATES_DIR:-/tmp/tmux-pane-states-$(id -un)}"
-state_dir="$tmux_dir/pane-state"
+state_dir="$tmux_dir/tmux_pane_state"
 # The directory of the user must stay private, and `mkdir -p` alone would
 # give it the mode of the umask, which can let the group write to it. The mode
 # applies only to a directory that this call creates, so an existing one keeps
