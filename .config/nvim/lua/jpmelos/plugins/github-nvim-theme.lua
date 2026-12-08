@@ -9,8 +9,8 @@ return {
         -- Use the `github_light` theme from this colorscheme.
         vim.cmd("colorscheme github_light")
 
-        vim.cmd("hi Normal guibg=#fafafa")
-        vim.cmd("hi NormalNC guibg=#fafafa")
+        vim.cmd("hi Normal guibg=#ffffff")
+        vim.cmd("hi NormalNC guibg=#ffffff")
 
         -- Customize inactive status line, to make it appear. By default, it is
         -- invisible in this theme.
