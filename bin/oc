@@ -55,7 +55,9 @@
 # /                     container path outside of the fixed mounts, or `~`
 # /                     or `~/...`, which resolves to the home directory
 # /                     like on the host. Append `:rw` for read-write,
-# /                     otherwise the mount is read-only.
+# /                     otherwise the mount is read-only. A read-write
+# /                     source that overlaps `~/devel` must stay inside the
+# /                     active project.
 # /   --verbose         Print the Docker command before running it
 # /   --help, -h        Show this help
 # /
@@ -67,7 +69,7 @@
 # /   or a directory pass through to it. File tools may read or edit
 # /   anywhere inside the container: the origin `opencode.json` allows
 # /   every `external_directory` request, and the host trees the
-# /   container sees read-write are `~/devel` and the read-write
+# /   container sees read-write are the active project and the read-write
 # /   `--add-volume` mounts.
 # /   A `--standalone` or `--server` that you pass wins.
 # /   A first argument that names another subcommand (`run`, `serve`,
@@ -284,12 +286,11 @@
 # /   The dotfiles repository holds the scripts that the agent calls and
 # /   the `.config/opencode` directory, the origin. Every run copies the
 # /   origin into `/tmp/<container>/opencode_config`, and the container
-# /   sees that copy at `~/.config/opencode`. When the project is neither
-# /   the dotfiles repository nor the `dotfiles-overlay` repository, the
-# /   container sees each existing one read-only, so the agent cannot change
-# /   the origin or the local overlay files. When the project is one of the
-# /   two, both stay read-write, because they work together. The launcher
-# /   refuses to start when the path to the origin goes through a link,
+# /   sees that copy at `~/.config/opencode`. `~/devel` is mounted
+# /   read-only, and the launcher mounts only the active project
+# /   read-write over it. Every other repository under `~/devel`, including
+# /   the dotfiles repositories, stays read-only. The launcher refuses to
+# /   start when the path to the origin goes through a link,
 # /   because a link can lead out of the mount of the repository. A link
 # /   inside the origin stays a link with the same target in the copy, so the
 # /   copy never brings a host file from outside of the origin into the
@@ -308,11 +309,11 @@
 # /   keybind that you change inside the interface is gone at the next
 # /   launch.
 # /
-# /   When the project is one of the dotfiles repositories, the agent can
+# /   When the project is the dotfiles repository, the agent can
 # /   edit the scripts that run on the host, such as `bin/oc`, `bin/jc`,
 # /   `bin/list_project_dirs`, and `bin/pane-state-sync`. The next launch
-# /   runs that code as you. Run an agent on a dotfiles repository only when
-# /   you trust it.
+# /   runs that code as you. Run an agent on the dotfiles repository only
+# /   when you trust it.
 # /
 # /   The host task daemon runs its allowlisted programs on the Mac with
 # /   your credentials, outside of the container. The allowlist is a file
@@ -320,13 +321,11 @@
 # /   change it. Check the allowlist before you launch an agent on a
 # /   repository that you do not trust.
 # /
-# /   The `~/devel` mount is read-write, and file tools may reach all of
-# /   it, so the agent can edit every repository that the container sees
-# /   under `~/devel`, not only the project. See `Projects` for the
-# /   repositories that the container sees. Only the dotfiles repositories
-# /   are read-only, and a run that starts in either one keeps both
-# /   read-write. Move a repository that the agent must not touch out
-# /   of `~/devel`. A hidden profile directory stays hidden only
+# /   The `~/devel` mount is read-only. The launcher mounts only the
+# /   active project read-write over it. File tools may reach all of
+# /   `~/devel`, but a write outside the active project fails. When the
+# /   container starts outside a project, every path under `~/devel`
+# /   stays read-only. A hidden profile directory stays hidden only
 # /   below `~/devel`. An `--add-volume` mount can expose it at another
 # /   path. Each `--add-volume` mount exposes one more host directory to the
 # /   agent. The mount is read-only unless it ends in `:rw`. The launcher
@@ -335,12 +334,12 @@
 # /   a target that overlaps a fixed mount or a system path. It refuses
 # /   a source that exposes the launcher data directory
 # /   `~/.local/share/oc`, which holds the image build locks. It refuses
-# /   a read-write source that exposes a read-only repository outside of
-# /   its read-only mount.
+# /   a read-write source that overlaps `~/devel` outside the active
+# /   project.
 # /
 # /   The image build runs the `jpenv-container.sh` file of the project.
 # /   A cloned repository can commit one, and the agent can write one
-# /   into any project under `~/devel`. The script cannot reach the
+# /   into the active project. The script cannot reach the
 # /   host, but it controls the image that the agent of that project
 # /   runs in. Read the file before you launch on a repository that you do
 # /   not trust.
@@ -459,10 +458,6 @@ LATEST_VERSION_CACHE_NAME = "opencode-latest-version.json"
 # Name of the file in the project root that the image build runs. The
 # Dockerfile reads it from the build context under the same name.
 CONTAINER_SCRIPT_NAME = "jpenv-container.sh"
-# Name of the overlay dotfiles repository, a sibling of the dotfiles
-# repository. The container sees it read-only when it is present, unless the
-# project is one of the dotfiles repositories.
-OVERLAY_DOTFILES_DIR_NAME = "dotfiles-overlay"
 # Prefix of the host directory, right below `/tmp`, where the `pane-state` and
 # `chime` scripts write and `pane-state-sync` reads. The user name follows the
 # prefix. See the `tmux` section of the help for why the directory is there.
@@ -487,6 +482,7 @@ RESERVED_ENV_VARS = frozenset(
         "AGENT_CONTAINER_NAME",
         "AGENT_FAST_PERMISSIONS",
         "AGENT_PROFILE",
+        "AGENT_PROJECT_ROOT",
         "AI_DEFAULT_NEXT",
         "AI_HOST_TASKS_DIR",
         "OPENCODE_CONFIG_DIR",
@@ -834,11 +830,6 @@ class HostPaths:
     # the origin of the OpenCode configuration.
     dotfiles_dir: str
     resolved_dotfiles_dir: str
-    # The overlay dotfiles repository, when it exists. It holds the local
-    # per-project files that the container sees read-only unless the project
-    # is one of the dotfiles repositories.
-    overlay_dotfiles_dir: str | None
-    resolved_overlay_dotfiles_dir: str | None
     # The directory that every launch copies into the per-run `/tmp`
     # directory.
     origin_dir: str
@@ -874,18 +865,6 @@ def resolve_host_paths():
     dotfiles_dir = os.path.join(devel_dir, "dotfiles")
     resolved_dotfiles_dir = os.path.realpath(dotfiles_dir)
 
-    # The overlay dotfiles repository is a sibling of the dotfiles
-    # repository. The container sees it through its own mount, so a link could
-    # lead out of that mount. A missing directory means no such repository.
-    overlay_dotfiles_dir = os.path.join(devel_dir, OVERLAY_DOTFILES_DIR_NAME)
-    if os.path.islink(overlay_dotfiles_dir):
-        die(f"{overlay_dotfiles_dir} is a link, expected a real directory")
-    if os.path.isdir(overlay_dotfiles_dir):
-        resolved_overlay_dotfiles_dir = os.path.realpath(overlay_dotfiles_dir)
-    else:
-        overlay_dotfiles_dir = None
-        resolved_overlay_dotfiles_dir = None
-
     # A link below the dotfiles repository could take the origin out of the
     # mount of the repository.
     origin_relative_path = os.path.join(".config", "opencode")
@@ -904,8 +883,6 @@ def resolve_host_paths():
         resolved_devel_dir=resolved_devel_dir,
         dotfiles_dir=dotfiles_dir,
         resolved_dotfiles_dir=resolved_dotfiles_dir,
-        overlay_dotfiles_dir=overlay_dotfiles_dir,
-        resolved_overlay_dotfiles_dir=resolved_overlay_dotfiles_dir,
         origin_dir=origin_dir,
         dockerfile_path=os.path.join(
             dotfiles_dir, "references", "ai_containers", "Dockerfile_oc"
@@ -2720,49 +2697,24 @@ def scratch_space_args(profile_paths):
     ]
 
 
-def read_only_repo_dirs(paths):
-    # Returns the `(path, resolved_path)` pairs of the repositories that the
-    # container sees read-only unless the project is one of them.
-    repos = [(paths.dotfiles_dir, paths.resolved_dotfiles_dir)]
-    if paths.overlay_dotfiles_dir is not None:
-        repos.append(
-            (paths.overlay_dotfiles_dir, paths.resolved_overlay_dotfiles_dir)
-        )
-    return repos
-
-
-def is_dotfiles_project(paths, project_root):
-    # Whether the project is one of the dotfiles repositories. The two
-    # repositories work together, so the project of either one keeps both
-    # read-write.
-    return project_root is not None and project_root in {
-        paths.dotfiles_dir,
-        paths.overlay_dotfiles_dir,
-    }
-
-
 def devel_mount_args(run_config):
     paths = run_config.paths
     args = [
-        # Mount the entire `~/devel` directory and set the project root as the
-        # working directory.
+        # Mount the entire `~/devel` directory read-only and set the project
+        # root as the working directory. The active project gets a read-write
+        # mount over it below. Docker applies the deeper mount last.
         "--volume",
-        f"{paths.resolved_devel_dir}:{paths.devel_dir}",
+        f"{paths.resolved_devel_dir}:{paths.devel_dir}:ro",
         "--workdir",
         run_config.workdir,
     ]
 
-    # The dotfiles repository is the source of the agent scripts and of the
-    # `.config/opencode` directory that every run copies, and the overlay
-    # dotfiles repository holds the local per-project files. Mount each one
-    # read-only over the `~/devel` mount, so the agent cannot change what the
-    # next run installs or the local overlay files. Docker applies the deeper
-    # mount last, so the read-only one wins. A run that starts in either
-    # repository keeps both read-write, because the two work together. The
-    # launcher refuses a link at either path, so the unresolved paths compare.
-    if not is_dotfiles_project(paths, run_config.project_root):
-        for repo_dir, resolved_repo_dir in read_only_repo_dirs(paths):
-            args += ["--volume", f"{resolved_repo_dir}:{repo_dir}:ro"]
+    if run_config.project_root is not None:
+        args += [
+            "--volume",
+            f"{os.path.realpath(run_config.project_root)}:"
+            f"{run_config.project_root}",
+        ]
 
     # Each hidden directory gets an empty, read-only tmpfs over it, so its
     # projects stay out of the container. Docker sorts the bind mounts and the
@@ -2814,6 +2766,10 @@ def agent_env_args(run_config):
         # This is used to show the active profile in the status line.
         "--env",
         f"AGENT_PROFILE={run_config.profile}",
+        # This is used to show the Git branch in the status line only when
+        # the session runs inside the active project.
+        "--env",
+        f"AGENT_PROJECT_ROOT={run_config.project_root or ''}",
         # This is used to show the container name in the TUI footer.
         "--env",
         f"AGENT_CONTAINER_NAME={run_config.container_name}",
@@ -3074,9 +3030,8 @@ def resolve_add_volume_source(spec, raw_source):
 def check_add_volume_target(spec, target, paths, profile_paths):
     # Refuse a target that overlaps a fixed mount in either direction. A
     # target under one shadows part of it, and a target above one shadows it
-    # whole. Any overlap with `~/devel` fails here, so an extra read-write
-    # mount cannot bypass the dotfiles read-only overlay, and an extra mount
-    # cannot replace the empty mount over a hidden directory.
+    # whole. Any overlap with `~/devel` fails here, so an extra mount cannot
+    # replace the project mount or the empty mount over a hidden directory.
     home = paths.home
     config_dir = f"{home}/.config/opencode"
     git_config_dir = f"{home}/.config/git"
@@ -3113,23 +3068,28 @@ def check_add_volume_target(spec, target, paths, profile_paths):
 def check_add_volume_read_only_repos(
     spec, source, paths, project_root, read_only
 ):
-    # The repositories that the container sees read-only must stay read-only
-    # unless the project is one of the dotfiles repositories. A read-write
-    # extra mount that holds one or sits in one exposes it read-write at a
-    # second path.
-    if is_dotfiles_project(paths, project_root):
+    # Only the active project is writable under `~/devel`. A read-write extra
+    # mount that overlaps `~/devel` outside the active project would expose
+    # another path read-write.
+    if read_only:
         return
-    for repo_dir, resolved_repo_dir in read_only_repo_dirs(paths):
-        if (
-            source == resolved_repo_dir
-            or is_below(source, resolved_repo_dir)
-            or is_below(resolved_repo_dir, source)
+    if project_root is not None:
+        resolved_project_root = os.path.realpath(project_root)
+        if source == resolved_project_root or is_below(
+            source, resolved_project_root
         ):
-            if not read_only:
-                die(
-                    f"--add-volume {spec!r} touches the read-only "
-                    f"repository {repo_dir}, must be read-only"
-                )
+            return
+    devel_dir = paths.resolved_devel_dir
+    if (
+        source == devel_dir
+        or is_below(source, devel_dir)
+        or is_below(devel_dir, source)
+    ):
+        die(
+            f"--add-volume {spec!r} source {source} overlaps "
+            f"{paths.devel_dir}, and only the active project is writable "
+            "under it"
+        )
 
 
 def check_add_volume_launcher_data(spec, source, paths):

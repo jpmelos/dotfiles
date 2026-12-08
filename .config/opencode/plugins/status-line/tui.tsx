@@ -3,8 +3,8 @@ import { createEffect, For, Show } from "solid-js"
 import type { Renderable } from "@opentui/core"
 
 // Show the container and profile names, the current directory, and the Git
-// branch on a row below the prompt. The launcher sets the container and
-// profile names.
+// branch on a row below the prompt. The launcher sets the container, profile,
+// and project root.
 export default Plugin.define({
   id: "jpenv.status-line",
   setup: (context) => {
@@ -141,6 +141,7 @@ function HomeStatus(props: { context: Plugin.Context; parts: string[] }) {
 }
 
 function StatusParts(props: { context: Plugin.Context; parts: string[]; sessionID?: string }) {
+  const projectRoot = (process.env.AGENT_PROJECT_ROOT ?? "").trim()
   const location = () => {
     if (props.sessionID) {
       return props.context.data.session.get(props.sessionID)?.location
@@ -152,7 +153,13 @@ function StatusParts(props: { context: Plugin.Context; parts: string[]; sessionI
     const current = location()
     if (current) {
       parts.push(`📌 ${props.context.ui.format.path(current.directory)}`)
-      const branch = props.context.data.location.vcs.info(current)?.branch.current
+      const insideProject =
+        projectRoot !== "" &&
+        (current.directory === projectRoot ||
+          current.directory.startsWith(`${projectRoot}/`))
+      const branch = insideProject
+        ? props.context.data.location.vcs.info(current)?.branch.current
+        : undefined
       if (branch) {
         parts.push(`🌿 ${branch}`)
       }
