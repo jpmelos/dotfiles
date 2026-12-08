@@ -601,13 +601,37 @@ complete -F _j_completion je
 #                                       #
 #########################################
 
+# Print the projects under a root directory, one relative path per line. A
+# directory is a project when it holds a `.git` entry. The scan does not
+# descend into a project. The scan does not descend into a link, because a link
+# to an ancestor would make the descent run forever. The scan skips hidden
+# directories, because `*` does not match a leading dot.
+_x_list_projects() {
+    local root="$1"
+    local dir="$2"
+    local entry
+
+    for entry in "$dir"/*/; do
+        [ -d "$entry" ] || continue
+
+        if [ -e "${entry}.git" ]; then
+            local relative="${entry#"$root"/}"
+            echo "${relative%/}"
+        elif [ -L "${entry%/}" ]; then
+            continue
+        else
+            _x_list_projects "$root" "${entry%/}"
+        fi
+    done
+}
+
 # Navigate to a project in ~/devel with TUI selection.
 x() {
     local project
     project=$(
         {
             echo "Projects Root"
-            list_project_dirs
+            _x_list_projects "$HOME/devel" "$HOME/devel" | sort
         } | fzf --prompt="Select project: " --height=40% --reverse --query="$*"
     ) || return $?
 

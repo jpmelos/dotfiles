@@ -311,7 +311,7 @@
 # /
 # /   When the project is the dotfiles repository, the agent can
 # /   edit the scripts that run on the host, such as `bin/oc`, `bin/jc`,
-# /   `bin/list_project_dirs`, and `bin/pane-state-sync`. The next launch
+# /   and `bin/pane-state-sync`. The next launch
 # /   runs that code as you. Run an agent on the dotfiles repository only
 # /   when you trust it.
 # /

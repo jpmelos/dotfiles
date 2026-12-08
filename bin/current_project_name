@@ -2,10 +2,10 @@
 set -euo pipefail
 trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 
-# Print the name of the project that holds the current directory, as
-# `list_project_dirs` reports it. In a linked git worktree, print the name of
-# the main repository, a colon, and the checked-out branch instead. Print
-# nothing when the current directory is inside no project.
+# Print the name of the project that holds the current directory. In a linked
+# git worktree, print the name of the main repository, a colon, and the
+# checked-out branch instead. Print nothing when the current directory is
+# inside no project.
 #
 # Usage: current_project_name
 
@@ -21,9 +21,9 @@ main() {
     current_dir="$(pwd -P 2> /dev/null)" || return 0
     [[ "$current_dir" == "$devel_dir"/* ]] || return 0
 
-    # Walk down from `~/devel`. The first directory with a `.git` entry and no
-    # `.list_project_dirs_ignore` file is the project. Both paths above are
-    # resolved, so no component on the way is a link.
+    # Walk down from `~/devel`. The first directory with a `.git` entry is the
+    # project. Both paths above are resolved, so no component on the way is a
+    # link.
     local -a components
     IFS='/' read -r -a components <<< "${current_dir#"$devel_dir"/}"
     local project_dir=""
@@ -31,8 +31,7 @@ main() {
     local component
     for component in "${components[@]}"; do
         candidate="$candidate/$component"
-        if [ -e "$candidate/.git" ] \
-            && [ ! -e "$candidate/.list_project_dirs_ignore" ]; then
+        if [ -e "$candidate/.git" ]; then
             project_dir="$candidate"
             break
         fi

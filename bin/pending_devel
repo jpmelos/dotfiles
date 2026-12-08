@@ -20,10 +20,10 @@ BAR_WIDTH = 40
 MAX_STATUS_LINES = 10
 
 
-def list_project_dirs(devel_dir):
+def list_projects(devel_dir):
     # Returns the sorted relative paths of projects under `devel_dir`.
-    # A project holds `.git` and lacks `.list_project_dirs_ignore`.
-    # The scan skips a link that lacks both markers.
+    # A project holds `.git`.
+    # The scan does not enter a link.
     # The scan enters other directories to find nested projects.
     projects = []
 
@@ -40,12 +40,7 @@ def list_project_dirs(devel_dir):
             except OSError:
                 continue
             git_marker = os.path.join(full_path, ".git")
-            ignore_marker = os.path.join(
-                full_path, ".list_project_dirs_ignore"
-            )
-            if os.path.exists(git_marker) and not os.path.exists(
-                ignore_marker
-            ):
+            if os.path.exists(git_marker):
                 projects.append(os.path.relpath(full_path, devel_dir))
             elif os.path.islink(full_path):
                 continue
@@ -277,7 +272,7 @@ def main():
     if not os.path.isdir(resolved_devel_dir):
         raise click.ClickException(f"{devel_dir} does not exist.")
 
-    projects = list_project_dirs(resolved_devel_dir)
+    projects = list_projects(resolved_devel_dir)
     total = len(projects)
     styled_devel = click.style("~/devel", bold=True)
     if total == 0:
