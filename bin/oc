@@ -17,9 +17,12 @@
 # /                     `permissions`, and `fast_permissions`
 # /                     of that profile in `~/config.json` (default: the
 # /                     first component below `~/devel` when that component
-# /                     is a key of `opencode.profiles`, and the user name
-# /                     otherwise). The profile also selects the projects
-# /                     that the container sees. See `Projects`
+# /                     is a key of `opencode.profiles`, and the default
+# /                     profile otherwise). The value must be the profile of
+# /                     the active project or the default profile. Only the
+# /                     default profile is allowed when the current directory
+# /                     is not inside a project. The profile also selects the
+# /                     projects that the container sees. See `Projects`
 # /   --channel <name>  OpenCode version to install in the image
 # /                     (default: `latest`). Accepts `latest` or a version
 # /                     such as `2.0.26`. The version is part of the image
@@ -76,34 +79,36 @@
 # /   the profile.
 # /
 # / Projects:
-# /   A project is a directory that `list_project_dirs` reports. When the
-# /   current directory is the project root or any directory below it,
-# /   the container starts in the root. When the current directory is not
-# /   inside a project, the container starts in the current directory when
-# /   that directory is under `~/devel`, and in `~/devel` otherwise. The
-# /   profile is the first component below `~/devel` when that component is
-# /   a key of `opencode.profiles`, so `~/devel/orgname/project` and
-# /   `~/devel/orgname` select `orgname` when `orgname` is a profile. Every
-# /   other directory uses the user name.
-# /   `~/devel`, every project, and every directory between the two must
-# /   be real directories, not links. The container sees `~/devel` through
-# /   one mount, and a link whose target is outside of that mount does not
-# /   resolve inside it. The launcher refuses to start when it finds one.
+# /   A project is a directory below `~/devel` that holds a `.git` entry.
+# /   The launcher walks up from the current directory to `~/devel`. The
+# /   first directory with a `.git` entry is the project root. A directory
+# /   outside `~/devel` is not a project, even when it holds a `.git`
+# /   entry. The launcher then starts the container in `~/devel`.
+# /   When the current directory is the project root or any directory
+# /   below it, the container starts in the root. When the current
+# /   directory is not inside a project, the container starts in the
+# /   current directory when that directory is under `~/devel`, and in
+# /   `~/devel` otherwise.
 # /
-# /   The container sees the projects of two profiles only: the profile
-# /   of the run, and the profile of the user name. An organization
-# /   directory is a directory right below `~/devel` that holds projects,
-# /   is not itself a project, and has the name of a key of
-# /   `opencode.profiles`, such as `orgname` for
-# /   `~/devel/orgname/project`. The launcher mounts an empty, read-only
-# /   directory over each organization directory whose name is not one of
-# /   these two profiles. The container sees the name of a hidden
-# /   directory, but not its contents. A directory right below `~/devel`
-# /   whose name is not a profile is not an organization, so the launcher
-# /   never hides it. So, for the user `jdoe`, the `jdoe` profile sees no
-# /   project under `~/devel/orgname`, and the `orgname` profile sees the
-# /   projects of both profiles. A profile that hides the working
-# /   directory is an error.
+# /   The profile is the first component below `~/devel` when that
+# /   component is a key of `opencode.profiles`, and the default profile
+# /   otherwise. The default profile is the profile with `default: true`
+# /   in `~/config.json`. Exactly one profile must have it. The user name
+# /   is not a profile unless a profile uses it as a key.
+# /
+# /   The container sees the default profile directory, the active
+# /   profile directory, the profile directory of the launch directory, and
+# /   the profile directory of the active project.
+# /   A profile directory is a directory right below `~/devel` whose name
+# /   is a key of `opencode.profiles`. The launcher mounts an empty,
+# /   read-only directory over each profile directory that is not visible.
+# /   The container sees the name of a hidden directory, but not its
+# /   contents. A profile directory with no projects can be hidden. A
+# /   profile directory with a `.git` entry is an error. A directory
+# /   right below `~/devel` whose name is not a profile is never hidden.
+# /
+# /   A path below `~/devel` that resolves outside `~/devel` is not a
+# /   project. The launcher warns and starts the container in `~/devel`.
 # /
 # / Project script:
 # /   When the project root holds a `jpenv-container.sh` file, the image
@@ -119,16 +124,16 @@
 # /
 # /   The file can be a link, such as one into another repository under
 # /   `~/devel`. The target must be a regular file that you own, under
-# /   `~/devel` and outside of the hidden organization directories. The
+# /   `~/devel` and outside of the hidden profile directories. The
 # /   image holds the content of the target, and the container must not
 # /   see a file of the host that no mount exposes.
 # /   The launcher refuses to start when the file breaks one of these
 # /   rules.
 # /
 # / Configuration:
-# /   Reads an optional configuration file at `~/config.json` with API
-# /   keys and other configuration, through `jc get`. See `jc --help`
-# /   for the rules on the file.
+# /   Reads the configuration file at `~/config.json` with API keys and
+# /   other configuration, through `jc get`. The file is required. See
+# /   `jc --help` for the rules on the file.
 # /
 # /   The profile directory `~/.local/share/opencode-<name>` holds the
 # /   database of the profile, with its login, history, and credentials.
@@ -141,6 +146,7 @@
 # /     "opencode": {
 # /       "profiles": {
 # /         "username": {
+# /           "default": true,
 # /           "env_map": {
 # /             "OPENCODE_API_KEY": "OPENCODE_API_KEY_USERNAME"
 # /           },
@@ -170,11 +176,16 @@
 # /   }
 # /   ```
 # /
-# /   A profile is a key of the `profiles` object. The user name is the
-# /   fallback profile, so it works without an entry. Every setting of a
-# /   profile is optional. An explicit `--profile` with any other name is
-# /   an error, because that is almost always a typo. Add a key to
-# /   `profiles` to define a new profile.
+# /   A profile is a key of the `profiles` object. Exactly one profile
+# /   must have `"default": true`. The launcher refuses to start when the
+# /   file is missing, when no profile is marked, when more than one is
+# /   marked, or when a key is not a valid profile name. The default
+# /   profile is the fallback profile. The user name is not a profile
+# /   unless a profile uses it as a key. Every setting of a profile other
+# /   than `default` is optional. An explicit `--profile` must name the
+# /   profile of the active project or the default profile, and only the
+# /   default profile is allowed when the current directory is not inside
+# /   a project. Add a key to `profiles` to define a new profile.
 # /
 # /   The `env_map` and `env_values` objects of a profile set variables
 # /   in the container. Each key names a variable in the container. In
@@ -257,7 +268,7 @@
 # /   RIPGREP_CONFIG_PATH
 # /                      The options file of ripgrep. Relayed when the
 # /                      file is under `~/devel` and outside of the hidden
-# /                      organization directories, where the container can
+# /                      profile directories, where the container can
 # /                      read it. Otherwise the container does not get it,
 # /                      and a warning says so.
 # /   TZ                 The time zone of the container. Without it, the
@@ -315,7 +326,7 @@
 # /   repositories that the container sees. Only the dotfiles repositories
 # /   are read-only, and a run that starts in either one keeps both
 # /   read-write. Move a repository that the agent must not touch out
-# /   of `~/devel`. A hidden organization directory stays hidden only
+# /   of `~/devel`. A hidden profile directory stays hidden only
 # /   below `~/devel`. An `--add-volume` mount can expose it at another
 # /   path. Each `--add-volume` mount exposes one more host directory to the
 # /   agent. The mount is read-only unless it ends in `:rw`. The launcher
@@ -427,6 +438,9 @@ FLAG_OPTIONS = {
 DEFAULT_OPENCODE_VERSION = "latest"
 # The exit status of `jc get` when the configuration file does not exist.
 JC_MISSING_CONFIG_STATUS = 2
+# The profile name becomes part of a directory name, so it must stay a single
+# path component without a leading dot or hyphen.
+PROFILE_NAME_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
 DOCKERFILE_DIGEST_LABEL = "dockerfile_sha256"
 CONTAINER_SCRIPT_DIGEST_LABEL = "container_script_sha256"
 BUILD_DATE_LABEL = "build_date"
@@ -571,29 +585,34 @@ def main():
     process_help_option(sys.argv[1:])
 
     paths = resolve_host_paths()
+    # The user name names the per-user host directories and the image. It is
+    # not a profile fallback. See `resolve_default_profile`.
     username = resolve_username()
 
     # Clear a pane state that an earlier run left behind. This process replaces
     # itself with the container, so it cannot clear the pane at exit.
     reset_pane_state(paths)
 
-    project_dirs = resolve_project_dirs(
-        list_project_dirs(paths.dotfiles_dir), paths.devel_dir
-    )
-    launch = resolve_launch_context(paths, project_dirs)
+    launch = resolve_launch_context(paths)
     user_profiles = load_user_profiles(paths.dotfiles_dir)
-    detection = detect_profile(paths, launch, username, user_profiles)
+    default_profile = resolve_default_profile(
+        user_profiles, paths.user_config_path
+    )
+    detection = detect_profile(paths, launch, user_profiles, default_profile)
 
     options = parse_options(sys.argv[1:], detection)
 
     profile = options.profile
     check_profile_is_valid(
-        profile, username, user_profiles, paths.user_config_path
+        profile,
+        launch,
+        user_profiles,
+        default_profile,
+        options.profile_detected,
     )
     hidden_dirs = resolve_hidden_dirs(
-        paths, project_dirs, profile, username, user_profiles
+        paths, launch, profile, default_profile, user_profiles
     )
-    check_launch_is_visible(launch.workdir, hidden_dirs, profile)
 
     # The options are checked before the Docker probe, so a typo in one of
     # them fails without a round trip to the daemon.
@@ -845,8 +864,7 @@ def resolve_host_paths():
     # The container sees `~/devel` through one mount at this path. A link
     # inside it whose target goes through the real path of `~/devel` does not
     # resolve inside the container, so the real path and this path must be
-    # the same directory entry. See `resolve_project_dirs` for the same rule
-    # on the projects.
+    # the same directory entry.
     if os.path.islink(devel_dir):
         die(f"{devel_dir} is a link, expected a real directory")
     resolved_devel_dir = os.path.realpath(devel_dir)
@@ -909,78 +927,6 @@ def resolve_username():
 # -----------------------------------------------------------------------------
 
 
-def list_project_dirs(dotfiles_dir):
-    try:
-        result = subprocess.run(
-            [os.path.join(dotfiles_dir, "bin", "list_project_dirs")],
-            stdout=subprocess.PIPE,
-            encoding="utf-8",
-            errors="replace",
-        )
-    except OSError as error:
-        die(f"cannot run list_project_dirs: {error}")
-    if result.returncode != 0:
-        die("list_project_dirs failed")
-    # An empty line would join to `~/devel` itself, and that path contains
-    # every directory that the launcher compares against it.
-    return [line for line in result.stdout.splitlines() if line]
-
-
-@dataclass
-class ProjectDir:
-    # The unresolved path. The `~/devel` mount exposes this path inside the
-    # container, so it is the one that every container-side path uses.
-    path: str
-    # The path with links resolved, for comparisons with other resolved paths.
-    # No component below `~/devel` is a link, so the two paths differ only
-    # when a component of the home directory is one.
-    resolved_path: str
-
-
-def resolve_project_dirs(relative_project_dirs, devel_dir):
-    # The container sees `~/devel` through one mount. A link inside it whose
-    # target goes through the real path of `~/devel` does not resolve inside
-    # the container, and a link to another project makes `list_project_dirs`
-    # report two names for one directory, where the name decides the profile.
-    # So a project, and every directory between `~/devel` and it, must be a
-    # real directory. See `find_link_component` for the check.
-    project_dirs = []
-    for relative_project_dir in relative_project_dirs:
-        link = find_link_component(devel_dir, relative_project_dir)
-        if link is not None:
-            die(
-                f"{link} is a link, expected a real directory. Projects, and "
-                f"the directories between {devel_dir} and them, "
-                "cannot be links"
-            )
-        path = os.path.join(devel_dir, relative_project_dir)
-        if not os.path.isdir(path):
-            # The output of `list_project_dirs` is decoded with replacement
-            # characters, so a name that is not valid UTF-8 comes out as a
-            # path that does not exist. The harness refuses to start on such
-            # a path.
-            log(f"Warning: {path} does not exist, skipping it")
-            continue
-        project_dirs.append(
-            ProjectDir(
-                path=path,
-                resolved_path=os.path.realpath(path),
-            )
-        )
-    return project_dirs
-
-
-def find_link_component(devel_dir, relative_project_dir):
-    # Returns the first path on the way from `devel_dir` down to the project
-    # that is a link, or `None` when every component is a real directory.
-    path = devel_dir
-    for component in relative_project_dir.split("/"):
-        path = os.path.join(path, component)
-        if os.path.islink(path):
-            return path
-    return None
-
-
 @dataclass
 class LaunchContext:
     # The current directory as the container sees it, or `None` when it is
@@ -996,7 +942,7 @@ class LaunchContext:
     project_name: str | None
 
 
-def resolve_launch_context(paths, project_dirs):
+def resolve_launch_context(paths):
     # Everything that follows works on the workdir. A run from a
     # subdirectory of a project must behave like a run from the root, and a
     # run from outside a project must still name a directory that the
@@ -1006,22 +952,51 @@ def resolve_launch_context(paths, project_dirs):
     except OSError as error:
         die(f"cannot read the current directory: {error}")
     current_container_path = map_to_container_path(current_dir, paths)
-    project_root = find_project_root(current_dir, project_dirs)
-    if project_root is not None:
+    if current_container_path is None:
+        warn_if_logical_path_left_devel(paths, current_dir)
+        # The container sees `~/devel` but not the current directory.
+        return LaunchContext(
+            current_container_path=None,
+            project_root=None,
+            workdir=paths.devel_dir,
+            project_name=None,
+        )
+    resolved_project_root = find_project_root(
+        current_dir, paths.resolved_devel_dir
+    )
+    if resolved_project_root is not None:
+        project_root = map_to_container_path(resolved_project_root, paths)
         workdir = project_root
         project_name = strip_leading_path(project_root, paths.devel_dir)
-    elif current_container_path is not None:
-        workdir = current_container_path
-        project_name = None
     else:
-        # The container sees `~/devel` but not the current directory.
-        workdir = paths.devel_dir
+        project_root = None
+        workdir = current_container_path
         project_name = None
     return LaunchContext(
         current_container_path=current_container_path,
         project_root=project_root,
         workdir=workdir,
         project_name=project_name,
+    )
+
+
+def warn_if_logical_path_left_devel(paths, resolved_current_dir):
+    # A link below `~/devel` can take the current directory outside of the
+    # mount. The shell keeps the unresolved path in `PWD`, so the warning can
+    # name both paths. A launch from outside `~/devel` without such a link
+    # does not warn.
+    logical_dir = os.environ.get("PWD")
+    if not logical_dir:
+        return
+    logical_dir = os.path.normpath(logical_dir)
+    if logical_dir != paths.devel_dir and not is_below(
+        logical_dir, paths.devel_dir
+    ):
+        return
+    log(
+        f"Warning: {logical_dir} resolves to {resolved_current_dir}, "
+        f"which is outside {paths.devel_dir}. Treating it as not a "
+        f"project. The container starts in {paths.devel_dir}."
     )
 
 
@@ -1039,25 +1014,18 @@ def map_to_container_path(path, paths):
     return None
 
 
-def find_project_root(current_dir, project_dirs):
-    # `current_dir` is already resolved, so the comparison runs on resolved
-    # paths. Return the unresolved path, because that is the path that the
-    # `~/devel` mount exposes inside the container.
-    #
-    # Longest resolved path first, so a nested project wins over a parent
-    # directory that is a project too. The comparison runs on resolved paths,
-    # so the order must come from them as well.
-    candidates = sorted(
-        project_dirs,
-        key=lambda project_dir: len(project_dir.resolved_path),
-        reverse=True,
-    )
-
-    for project_dir in candidates:
-        if current_dir == project_dir.resolved_path or is_below(
-            current_dir, project_dir.resolved_path
-        ):
-            return project_dir.path
+def find_project_root(current_dir, resolved_devel_dir):
+    # `current_dir` is already resolved. Return the resolved project root, or
+    # `None` when no directory from the current one up to `~/devel` holds a
+    # `.git` entry. `~/devel` itself is not a project.
+    candidate = current_dir
+    while candidate != resolved_devel_dir:
+        if os.path.exists(os.path.join(candidate, ".git")):
+            return candidate
+        parent = os.path.dirname(candidate)
+        if parent == candidate:
+            return None
+        candidate = parent
     return None
 
 
@@ -1075,53 +1043,43 @@ class HiddenDir:
     resolved_path: str
 
 
-def resolve_hidden_dirs(paths, project_dirs, profile, username, user_profiles):
-    # Returns the organization directories that the container must not show,
-    # sorted by path. An organization directory is the first component of a
-    # project path with two or more components, such as `orgname` for
-    # `orgname/project`, when that component is not a direct project and is a
-    # key of `opencode.profiles`. The profile sees the directory with its own
-    # name, and the directory with the user name. All other organization
-    # directories are hidden. A directory whose first component is not a
-    # profile is not an organization, so the launcher never hides it.
-    project_names = {
-        strip_leading_path(project_dir.path, paths.devel_dir)
-        for project_dir in project_dirs
-    }
-    organizations = set()
-    for project_dir in project_dirs:
-        relative_path = strip_leading_path(project_dir.path, paths.devel_dir)
-        organization, separator, _ = relative_path.partition("/")
-        if separator and organization not in project_names:
-            organizations.add(organization)
-    organizations &= set(user_profiles or {})
-    organizations -= {profile, username}
+def resolve_hidden_dirs(
+    paths, launch, profile, default_profile, user_profiles
+):
+    # Returns the profile directories that the container must not show. The
+    # default profile, the active profile, the profile of the launch
+    # directory, and the profile of the active project stay visible. A
+    # profile directory with a `.git` entry is an error, because a profile
+    # directory cannot also be a project.
+    directory_profile = resolve_directory_profile(
+        paths, launch, user_profiles, default_profile
+    )
+    visible_profiles = {default_profile, profile, directory_profile}
+    active_project_profile = resolve_active_project_profile(
+        launch, user_profiles, default_profile
+    )
+    if active_project_profile is not None:
+        visible_profiles.add(active_project_profile)
 
     hidden_dirs = []
-    for organization in sorted(organizations):
-        path = os.path.join(paths.devel_dir, organization)
+    for profile_name in sorted(user_profiles):
+        path = os.path.join(paths.devel_dir, profile_name)
+        if not os.path.isdir(path):
+            continue
+        if os.path.exists(os.path.join(path, ".git")):
+            die(
+                f"{path} is a profile directory and holds a `.git` entry. "
+                "A profile directory cannot be a project"
+            )
+        if profile_name in visible_profiles:
+            continue
         # `--tmpfs` reads the text after the first `:` as mount options.
         if ":" in path:
             die(f"cannot hide {path}, because its path holds a `:`")
-        # `resolve_project_dirs` refuses a link on the way to a project, so
-        # the organization directory is a real directory.
         hidden_dirs.append(
             HiddenDir(path=path, resolved_path=os.path.realpath(path))
         )
     return hidden_dirs
-
-
-def check_launch_is_visible(workdir, hidden_dirs, profile):
-    # A detected profile always sees its workdir. An explicit `--profile` can
-    # hide it, and the container then starts in an empty directory.
-    for hidden_dir in hidden_dirs:
-        if workdir == hidden_dir.path or is_below(workdir, hidden_dir.path):
-            organization = os.path.basename(hidden_dir.path)
-            die(
-                f"profile '{profile}' does not see {hidden_dir.path}, which "
-                f"holds the working directory {workdir}. Run without "
-                f"--profile, or with --profile {organization}"
-            )
 
 
 def find_hidden_dir(path, resolved_path, hidden_dirs):
@@ -1147,6 +1105,7 @@ def find_hidden_dir(path, resolved_path, hidden_dirs):
 @dataclass
 class Options:
     profile: str = ""
+    profile_detected: bool = False
     channel: str = DEFAULT_OPENCODE_VERSION
     process_output: bool = False
     force_rebuild: bool = False
@@ -1251,11 +1210,12 @@ def parse_options(argv, detection):
         die(f"Invalid channel name '{options.channel}'")
 
     profile_detected = not options.profile
+    options.profile_detected = profile_detected
     if profile_detected:
         options.profile = detection.profile
     # The profile becomes part of a directory name, so it must stay a single
     # path component without a leading dot or hyphen.
-    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}", options.profile):
+    if not PROFILE_NAME_PATTERN.fullmatch(options.profile):
         if profile_detected:
             die(
                 f"Invalid profile name '{options.profile}' detected from "
@@ -1299,21 +1259,41 @@ class ProfileDetection:
     source: str
 
 
-def detect_profile(paths, launch, username, user_profiles):
+def detect_profile(paths, launch, user_profiles, default_profile):
     # A profile is a key of `opencode.profiles`. The first component below
     # `~/devel`, such as `orgname` for `~/devel/orgname/project`, names the
-    # profile when it is a key. Every other directory uses the user name.
+    # profile when it is a key. Every other directory uses the default
+    # profile.
     first_component = launch_first_component(paths, launch)
-    if (
-        first_component is not None
-        and user_profiles is not None
-        and first_component in user_profiles
-    ):
+    if first_component is not None and first_component in user_profiles:
         return ProfileDetection(
             first_component,
             f"the directory {paths.devel_dir}/{first_component}",
         )
-    return ProfileDetection(username, "the user name")
+    return ProfileDetection(default_profile, "the default profile")
+
+
+def resolve_directory_profile(paths, launch, user_profiles, default_profile):
+    # Returns the profile of the launch directory. The first component below
+    # `~/devel` names the profile when it is a key of `opencode.profiles`.
+    # Every other directory uses the default profile.
+    first_component = launch_first_component(paths, launch)
+    if first_component is not None and first_component in user_profiles:
+        return first_component
+    return default_profile
+
+
+def resolve_active_project_profile(launch, user_profiles, default_profile):
+    # Returns the profile of the active project, or `None` when the current
+    # directory is not inside a project. The first component of the project
+    # path below `~/devel` names the profile when it is a key of
+    # `opencode.profiles`. Every other project uses the default profile.
+    if launch.project_name is None:
+        return None
+    first_component, _, _ = launch.project_name.partition("/")
+    if first_component in user_profiles:
+        return first_component
+    return default_profile
 
 
 def launch_first_component(paths, launch):
@@ -1427,6 +1407,54 @@ def load_user_profiles(dotfiles_dir):
     return profiles
 
 
+def resolve_default_profile(user_profiles, config_path):
+    # Returns the name of the one profile with `default: true`. The profile
+    # name becomes part of a directory name, so every key must be a valid
+    # profile name. A missing file, no default, or more than one default is
+    # fatal.
+    if user_profiles is None:
+        die(
+            f"{config_path} does not exist. Add a profile with "
+            "`default: true` to it"
+        )
+    if not user_profiles:
+        die(
+            f"{config_path} defines no profile. Add a profile with "
+            "`default: true` to it"
+        )
+    default_profiles = []
+    for profile_name, profile_config in user_profiles.items():
+        if not PROFILE_NAME_PATTERN.fullmatch(profile_name):
+            die(
+                f"profile name '{profile_name}' in {config_path} is not a "
+                "valid profile name"
+            )
+        if not isinstance(profile_config, dict):
+            continue
+        default_value = profile_config.get("default")
+        if default_value is None:
+            continue
+        if not isinstance(default_value, bool):
+            die(
+                f"`opencode.profiles.{profile_name}.default` in "
+                f"{config_path} is not a boolean"
+            )
+        if default_value:
+            default_profiles.append(profile_name)
+    if not default_profiles:
+        die(
+            f"no profile in {config_path} has `default: true`. "
+            "Add it to exactly one profile"
+        )
+    if len(default_profiles) > 1:
+        names = ", ".join(sorted(default_profiles))
+        die(
+            f"more than one profile in {config_path} has `default: true`: "
+            f"{names}. Keep it on exactly one profile"
+        )
+    return default_profiles[0]
+
+
 def find_profile_config(user_profiles, profile):
     # Returns the object of the profile, or `None` when there is none. A
     # `null` entry counts as no settings. Any other entry that is not an
@@ -1445,24 +1473,30 @@ def find_profile_config(user_profiles, profile):
     return profile_config
 
 
-def check_profile_is_valid(profile, username, user_profiles, config_path):
-    # A profile is a key of `opencode.profiles`. The user name is the
-    # fallback, so it is always valid. An explicit name with no key is
-    # almost always a typo, so it is fatal.
-    if profile == username:
+def check_profile_is_valid(
+    profile, launch, user_profiles, default_profile, profile_detected
+):
+    # A detected profile always follows the launch directory. An explicit
+    # profile must be the profile of the active project or the default
+    # profile. When the current directory is not inside a project, only the
+    # default profile is allowed.
+    if profile_detected or profile == default_profile:
         return
-    if user_profiles is not None and profile in user_profiles:
-        return
-    if user_profiles is None:
+    active_project_profile = resolve_active_project_profile(
+        launch, user_profiles, default_profile
+    )
+    if active_project_profile is None:
         die(
-            f"profile '{profile}' is not defined, and {config_path} does "
-            f"not exist. The only available profile is '{username}'"
+            f"profile '{profile}' is not allowed here. The current "
+            f"directory is not inside a project, so only the default "
+            f"profile '{default_profile}' is allowed"
         )
-    known_profiles = ", ".join(sorted(user_profiles)) or "none"
+    if profile == active_project_profile:
+        return
     die(
-        f"profile '{profile}' is not defined in {config_path}. Known "
-        f"profiles: {known_profiles}. Use one of them, or the user name "
-        f"'{username}'"
+        f"profile '{profile}' is not allowed here. Use the active project "
+        f"profile '{active_project_profile}' or the default profile "
+        f"'{default_profile}'"
     )
 
 
@@ -2533,7 +2567,7 @@ class RunConfig:
     docker_image_name: str
     container_name: str
     harness_print_mode: bool
-    # The organization directories that the container does not show.
+    # The profile directories that the container does not show.
     hidden_dirs: list
     # Checked `--add-volume` mounts, in the order given.
     extra_volumes: list = field(default_factory=list)
