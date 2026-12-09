@@ -132,8 +132,42 @@ export default Plugin.define({
       if (search === undefined) {
         return original(input, options)
       }
+      const limit = input.limit ?? 50
       const listed = await file.list({ location: input.location, path: search.directory }, options)
-      return { location: listed.location, data: rank(listed.data, location, search.fragment, input.limit ?? 50) }
+      const directLimit = search.fragment === "" ? limit : Math.ceil(limit / 2)
+      const direct = rank(
+        input.type === undefined ? listed.data : listed.data.filter((entry) => entry.type === input.type),
+        location,
+        search.fragment,
+        directLimit,
+      )
+      if (search.fragment === "") {
+        return { location: listed.location, data: direct }
+      }
+      // A fragment also searches every descendant, so a query can span path
+      // segments. The direct matches keep half of the result slots.
+      const found = await original(
+        {
+          query: search.fragment,
+          type: input.type,
+          limit,
+          location: { directory: search.directory },
+        },
+        options,
+      )
+      const seen = new Set(direct.map((entry) => entry.path))
+      const data = [...direct]
+      for (const entry of found.data) {
+        const absolute = path.resolve(search.directory, entry.path)
+        const relative = path.relative(location, absolute) || "."
+        const pathValue = (entry.type === "directory" ? relative + path.sep : relative) as FindOutput["data"][number]["path"]
+        if (seen.has(pathValue)) {
+          continue
+        }
+        seen.add(pathValue)
+        data.push({ path: pathValue, type: entry.type })
+      }
+      return { location: listed.location, data: data.slice(0, limit) }
     }
     file.__jpenvMentionOutsideOriginal = original
     file.find = find
