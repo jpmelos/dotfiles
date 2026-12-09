@@ -101,7 +101,7 @@ opt.listchars = {
 }
 
 -- Don't conceal anything. Projects that want to customize this should use a
--- workspace and a `.nvim.lua` file in their root directory.
+-- workspace and a `jpenv-nvim.lua` file in their root directory.
 opt.conceallevel = 0
 -- Conceal in all modes.
 opt.concealcursor = ""

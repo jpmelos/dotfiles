@@ -2,10 +2,10 @@
 ^/.git
 ^/.gitignore
 ^/.mdformat.toml
-^/.nvim.lua
 ^/.stow-local-ignore
 ^/.stowrc
 ^/README.md
+^/jpenv-nvim.lua
 ^/jpenv-scratch
 ^/references
 ^/ruff.toml

@@ -1,5 +1,5 @@
--- Use a repository-local `.nvim.lua` file to configure linters for specific
--- projects. Like this:
+-- Use a repository-local `jpenv-nvim.lua` file to configure linters for
+-- specific projects. Like this:
 -- ```
 -- vim.g.linters_by_ft = { rust = { ... } }
 -- ```

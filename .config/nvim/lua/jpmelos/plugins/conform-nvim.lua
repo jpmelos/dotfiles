@@ -15,8 +15,8 @@
 -- ```
 -- vim.g.disable_autoformat = { "**/Cargo.lock" }
 -- ```
--- Use a repository-local `.nvim.lua` file to configure formatters for specific
--- projects. Like this:
+-- Use a repository-local `jpenv-nvim.lua` file to configure formatters for
+-- specific projects. Like this:
 -- ```
 -- vim.g.formatters_by_ft = { python = { ... } }
 -- ```
@@ -223,8 +223,8 @@ return {
         -- ButWritePost: After saving a buffer.
         -- Note: Autoformat is disabled by default, since `g.enable_autoformat`
         -- and `b.enable_autoformat` start out as `nil`, which resolves to
-        -- `false` in boolean contexts. Use a repository-local `.nvim.lua` file
-        -- to enable autoformatting for specific projects, and the commands
+        -- `false` in boolean contexts. Use a repository-local `jpenv-nvim.lua`
+        -- file to enable autoformatting for specific projects, and the commands
         -- `FormatToggle[!]`, `FormatEnable[!]`, and `FormatDisable[!]` to
         -- enable and disable autoformatting globally or for a specific buffer
         -- (with a bang).

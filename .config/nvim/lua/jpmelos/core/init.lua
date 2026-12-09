@@ -11,7 +11,7 @@ require("jpmelos.core.keymaps")
 require("jpmelos.core.diagnostics")
 
 -- Add lazy's path to Vim's `PATH`. This will allow things like
--- `require("jpmelos.plugins.conform-nvim")` to be used from `.nvim.lua`
+-- `require("jpmelos.plugins.conform-nvim")` to be used from `jpenv-nvim.lua`
 -- project files.
 vim.g.lazypath = vim.fn.stdpath("data") .. "/lazy/lazy.nvim"
 vim.opt.rtp:prepend(vim.g.lazypath)
@@ -55,8 +55,8 @@ local function read_file(fullpath)
 end
 
 local function source_nvim_lua_file()
-    -- Load local ./.nvim.lua file, if one exists.
-    local exrc_path = vim.fn.getcwd() .. "/.nvim.lua"
+    -- Load local ./jpenv-nvim.lua file, if one exists.
+    local exrc_path = vim.fn.getcwd() .. "/jpenv-nvim.lua"
     if vim.fn.filereadable(exrc_path) ~= 1 then
         return
     end
@@ -79,7 +79,7 @@ local function source_nvim_lua_file()
         -- The file is new or changed since it was last trusted. Show it and
         -- ask for approval before trusting it.
         local choice = vim.fn.confirm(
-            "exrc: .nvim.lua is new or changed:\n"
+            "exrc: jpenv-nvim.lua is new or changed:\n"
                 .. fullpath
                 .. "\n\n"
                 .. current_content
@@ -88,7 +88,7 @@ local function source_nvim_lua_file()
             2
         )
         if choice ~= 1 then
-            vim.notify("Skipped untrusted .nvim.lua", vim.log.levels.WARN)
+            vim.notify("Skipped untrusted jpenv-nvim.lua", vim.log.levels.WARN)
             return
         end
 
@@ -96,7 +96,7 @@ local function source_nvim_lua_file()
             vim.secure.trust({ path = fullpath, action = "allow" })
         if not ok then
             vim.notify(
-                "Error trusting .nvim.lua: " .. err,
+                "Error trusting jpenv-nvim.lua: " .. err,
                 vim.log.levels.ERROR
             )
             return
@@ -117,16 +117,16 @@ local function source_nvim_lua_file()
         if chunk then
             local ok, exec_err = pcall(chunk)
             if ok then
-                vim.notify("Sourced .nvim.lua")
+                vim.notify("Sourced jpenv-nvim.lua")
             else
                 vim.notify(
-                    "Error executing .nvim.lua: " .. exec_err,
+                    "Error executing jpenv-nvim.lua: " .. exec_err,
                     vim.log.levels.ERROR
                 )
             end
         else
             vim.notify(
-                "Error loading .nvim.lua: " .. err,
+                "Error loading jpenv-nvim.lua: " .. err,
                 vim.log.levels.ERROR
             )
         end
@@ -134,7 +134,7 @@ local function source_nvim_lua_file()
 end
 source_nvim_lua_file()
 
--- Register custom filetypes from `.nvim.lua` if defined.
+-- Register custom filetypes from `jpenv-nvim.lua` if defined.
 if vim.g.custom_filetypes then
     local project_root = vim.fn.getcwd()
     vim.filetype.add({
