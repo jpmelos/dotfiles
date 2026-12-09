@@ -5,7 +5,8 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 # Unstow and stow again the stow project in the current directory. The unstow
 # step also removes the links in the target that point into this project but
 # whose files no longer exist, so that renamed or deleted files leave no
-# orphaned links behind. Extra arguments go to `stow`.
+# orphaned links behind. Extra arguments go to `stow`. Shows the planned
+# changes first and asks for confirmation before it makes them.
 
 if [ ! -f .stowrc ]; then
     echo "Error: no .stowrc in $(pwd)." \
@@ -13,4 +14,72 @@ if [ ! -f .stowrc ]; then
     exit 1
 fi
 
-stow -R . "$@"
+# Print the path that a verbose `stow` line for an operation acts on.
+operation_path() {
+    local path="${1#* }"
+    local marker
+    for marker in " (duplicates previous action)" \
+        " (reverts previous action)"; do
+        path="${path%"${marker}"}"
+    done
+    path="${path%% => *}"
+    printf '%s' "${path}"
+}
+
+is_operation_line() {
+    [[ $1 =~ ^(LINK|UNLINK|MKDIR|RMDIR|MV):?[[:space:]] ]]
+}
+
+if ! dry_run_output="$(stow -n -v -R . "$@" 2>&1)"; then
+    printf '%s\n' "${dry_run_output}" >&2
+    exit 1
+fi
+mapfile -t dry_run_lines <<< "${dry_run_output}"
+
+# A restow plans the removal of every link and its creation again. Stow
+# cancels the pairs that undo each other and marks them in its output, so
+# collect the paths of the cancelled pairs.
+declare -A cancelled_paths=()
+for line in "${dry_run_lines[@]}"; do
+    if [[ ${line} == *"(reverts previous action)" ]]; then
+        path="$(operation_path "${line}")"
+        cancelled_paths["${path}"]=1
+    fi
+done
+
+# Keep every line that is not part of a cancelled pair.
+preview_lines=()
+has_change=false
+for line in "${dry_run_lines[@]}"; do
+    if [ -z "${line}" ] \
+        || [[ ${line} == *"(reverts previous action)" ]] \
+        || [[ ${line} == *"(duplicates previous action)" ]]; then
+        continue
+    fi
+    if is_operation_line "${line}"; then
+        path="$(operation_path "${line}")"
+        if [ -n "${cancelled_paths[${path}]:-}" ]; then
+            continue
+        fi
+        has_change=true
+    fi
+    preview_lines+=("${line}")
+done
+
+for line in "${preview_lines[@]}"; do
+    printf '%s\n' "${line}" >&2
+done
+
+if [ "${has_change}" = false ]; then
+    echo "No changes to apply." >&2
+    exit 0
+fi
+
+answer=
+# The prompt does not end the line, so end it when the input runs out.
+read -rp "Apply these changes? [y/N] " answer || echo
+if [[ $answer == [yY] ]]; then
+    stow -R . "$@"
+else
+    echo "No changes applied." >&2
+fi
