@@ -1,5 +1,3 @@
-^/.autoenv.enter
-^/.autoenv.leave
 ^/.config/opencode
 ^/.git
 ^/.gitignore

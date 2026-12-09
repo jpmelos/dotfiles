@@ -59,24 +59,6 @@ fi
 
 eval "$(starship init bash)"
 
-#################
-#               #
-#    autoenv    #
-#               #
-#################
-
-# Find authorized and unauthorized autoenvs in these files.
-[ -f ~/.autoenv_authorized ] || touch ~/.autoenv_authorized
-[ -f ~/.autoenv_not_authorized ] || touch ~/.autoenv_not_authorized
-
-# Enable autoenv leave too.
-export AUTOENV_ENABLE_LEAVE=1
-# Rename autoenv files to less generic names.
-export AUTOENV_ENV_FILENAME=.autoenv.enter
-export AUTOENV_ENV_LEAVE_FILENAME=.autoenv.leave
-
-[ -f ~/.autoenv/activate.sh ] && source ~/.autoenv/activate.sh
-
 ################################
 #                              #
 #    Homebrew's completions    #

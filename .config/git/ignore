@@ -6,9 +6,6 @@
 
 /.nvim.lua
 
-**/.autoenv.enter
-**/.autoenv.leave
-
 /.venv*
 
 **/AGENTS.local.md

@@ -32,10 +32,6 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/worktree-lib"
 
-# The directory that the caller ran `j` from. Resolve it before any subcommand
-# deletes it.
-caller_dir="$(pwd -P)"
-
 resolve_repo_paths
 
 subcommand="${1:-}"
@@ -106,16 +102,6 @@ case "$subcommand" in
             done < "$include_file"
         fi
 
-        if [ -e "$worktree_path/.autoenv.enter" ] \
-            && command -v autoenv-manage &> /dev/null; then
-            echo
-            echo \
-            "========= output: autoenv ======================================"
-            autoenv-manage copy "$main_repo_dir" "$worktree_path"
-            echo \
-            "========= output: autoenv ======================================"
-        fi
-
         echo
         echo "Done! Worktree created at: $worktree_path"
 
@@ -145,8 +131,6 @@ case "$subcommand" in
             exit 1
         fi
 
-        worktree_real_path="$(realpath "$worktree_path")"
-
         # The worktree directory is about to disappear. Run the rest from the
         # main repository, which outlives it.
         cd "$main_repo_dir"
@@ -155,21 +139,6 @@ case "$subcommand" in
         git worktree remove --force "$worktree_path"
 
         echo "/j-execute"
-        if [[ "$caller_dir" == "$worktree_real_path" \
-            || "$caller_dir" == "$worktree_real_path"/* ]]; then
-            # The shell that evaluates these commands is still inside the
-            # worktree directory, which no longer exists. autoenv runs leave
-            # hooks by changing into the previous directory, so that step
-            # fails and the main repo's enter hook then sees a stale
-            # environment. Run the leave hook explicitly, move to the main
-            # repo with the builtin `cd` so that autoenv never sees the dead
-            # directory, and then `cd` again so that autoenv runs the main
-            # repo's enter hook.
-            if [ -f "$main_repo_dir/.autoenv.leave" ]; then
-                echo "source $main_repo_dir/.autoenv.leave"
-            fi
-            echo "builtin cd $main_repo_dir"
-        fi
         echo "cd $main_repo_dir"
         ;;
     ls)

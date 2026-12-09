@@ -1570,8 +1570,6 @@ def run_task_child(
         if slave_fd > 2:
             os.close(slave_fd)
         os.chdir(home)
-        # `cd` is autoenv's function in the login shell, so the folder's
-        # enter hook runs before the command.
         # A normal terminal starts the shell with the default signal actions.
         for signal_number in IGNORED_SIGNALS:
             signal.signal(signal_number, signal.SIG_DFL)
