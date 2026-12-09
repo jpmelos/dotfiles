@@ -59,9 +59,9 @@ return {
                 end,
             })
 
-        -- ripgrep arguments come from `$RIPGREP_CONFIG_PATH`. By default, it
-        -- is `~/.config/ripgrep/ripgreprc`, but it may be overridden for
-        -- projects with `.autoenv.enter`.
+        -- ripgrep arguments come from `$RIPGREP_CONFIG_PATH`. The `rg`
+        -- wrapper in `~/bin` points it at `jpenv-ripgreprc` in the current
+        -- project, or at `~/.config/ripgrep/ripgreprc` otherwise.
         telescope.setup({
             -- Used for live_grep and grep_string. The command for find_files
             -- is specified below in the keybindings definitions.
