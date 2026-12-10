@@ -36,7 +36,7 @@ code by itself.
 Ideally, the prompt is one line: `Implement <task>.` Name the task by its
 canonical reference. Example prompts:
 
-- `Implement COMMS-2718.`
+- `Implement ORG-2718.`
 - `Implement https://github.com/org/repo/issues/123.`
 
 When the user writes the task description directly instead of providing a

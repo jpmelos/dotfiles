@@ -112,7 +112,7 @@ Save decisions at the end.
 - Record facts about the code, the intent, and the scope that affect future
   reviews.
 - Name the file with `YYYY-MM-DD-` prefix plus ticket, PR number, branch, file,
-  or subject, for example `2026-10-30-comms-1698-local-presence.md`.
+  or subject, for example `2026-10-30-org-1698-local-presence.md`.
 - Update the same file on later runs.
 - Create a new dated file only for a distinct task.
 - Move facts that apply to all tasks to

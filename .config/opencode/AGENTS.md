@@ -46,7 +46,7 @@
   organized.
 - Store task-specific memory in `jpenv-scratch/ai-memory/tasks`.
 - Name each task file with `YYYY-MM-DD-` prefix plus ticket, branch, or
-  subject, for example `2026-10-30-comms-1698-local-presence.md`.
+  subject, for example `2026-10-30-org-1698-local-presence.md`.
 - Update the same file on later runs for the same task.
 - Create a new dated file only for a distinct task.
 - Keep only task-specific facts in the dated file.
@@ -61,8 +61,8 @@
 - Apply these rules to PRs, issues, and tickets.
 - Refer to any issue, PR, ticket, or similar only by its canonical URL, without
   optional parts. Never use a bare number or code.
-  - For example, use `https://linear.app/close/issue/COMMS-1698`, not
-    `COMMS-1698` or `https://linear.app/close/issue/COMMS-1698/issue-slug`.
+  - For example, use `https://linear.app/orgname/issue/ORG-1698`, not
+    `ORG-1698` or `https://linear.app/orgname/issue/ORG-1698/issue-slug`.
 - Reference prior changes by the PR URL that introduced them, not by date. For
   example, instead of "Since 2026-10-27, ...", use "Since
   https://github.com/org/repo/pull/123, ...".
@@ -194,7 +194,7 @@
       - For example: `jpmelos-index-numbers-by-assigned-group`.
       - When the work addresses an issue, include the issue number as
         `jpmelos-{issue number}-{what the changeset does}`.
-        - For example: `jpmelos-comms-1705-clear-stale-pins-on-auto-agents`.
+        - For example: `jpmelos-org-1705-clear-stale-pins-on-auto-agents`.
     - `ai_git_reset <ref>` moves the current branch to `ref` and keeps commit
       changes in the worktree.
       - The command fails unless `ref` is an ancestor of `HEAD` and each commit

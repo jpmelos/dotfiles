@@ -106,6 +106,7 @@ import tty
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 AGENTGATEWAY_IMAGE_NAME = "oc-agentgateway"
@@ -133,7 +134,6 @@ DATABASE_FILE_NAME = "agentgateway.db"
 PUBLIC_PROVIDER = "agentgateway"
 OPENCODE_MCP_SERVER = "agentgateway"
 OPENCODE_PROVIDER_HEADER = "X-OpenCode-Provider"
-OPENCODE_PACKAGE = "@ai-sdk/openai-compatible"
 UI_REALM = "agentgateway"
 DEFAULT_BUDGET_WINDOW = "30d"
 DEFAULT_BUDGET_ACTION = "Block"
@@ -159,35 +159,15 @@ OAUTH_REFRESHER_SCRIPT_LABEL = "oauth_script_sha256"
 OAUTH_REFRESHER_PIDS_LIMIT = "64"
 OAUTH_REFRESHER_MEMORY_LIMIT = "128m"
 OAUTH_REFRESHER_START_TIMEOUT_SECONDS = 5
-BUILTIN_PROVIDERS = frozenset({"openai", "anthropic"})
-BUILTIN_BASE_URLS = {
-    "openai": "https://api.openai.com/v1",
-    "anthropic": "https://api.anthropic.com/v1",
-}
-BUILTIN_FORMATS = {
-    "openai": ("completions", "responses"),
-    "anthropic": ("messages",),
-}
-PROTOCOL_FORMATS = {
-    "openai": "completions",
-    "openai-compatible": "completions",
-    "completions": "completions",
-    "responses": "responses",
-    "anthropic": "messages",
-    "anthropic-compatible": "messages",
+# models.dev API names that the gateway can carry, mapped to the Agentgateway
+# custom provider format.
+MODEL_API_FORMATS = {
+    "chat-completions": "completions",
     "messages": "messages",
-}
-PROVIDER_PROTOCOLS = {
-    "openai": "openai",
-    "anthropic": "anthropic",
+    "responses": "responses",
 }
 ANTHROPIC_VERSION_HEADER = "anthropic-version"
 ANTHROPIC_VERSION = "2023-06-01"
-OPENCODE_PACKAGES = {
-    "completions": "@ai-sdk/openai-compatible",
-    "responses": "@ai-sdk/openai",
-    "messages": "@ai-sdk/anthropic",
-}
 
 
 def main():
@@ -320,7 +300,7 @@ def load_opencode(paths):
     if result.returncode == 2:
         die(
             f"{paths.config_path} does not exist. Add an `opencode` object "
-            "with `gateway`, `providers`, `models`, `mcps`, and `profiles`"
+            "with `gateway`, `providers`, `mcps`, and `profiles`"
         )
     if result.returncode != 0:
         detail = result.stderr.strip() or "no error message from jc"
@@ -390,10 +370,6 @@ class ModelRef:
         self.variant = variant
 
 
-def model_path(model_ref):
-    return f"opencode.providers.{model_ref.provider}.models.{model_ref.model}"
-
-
 def parse_model_ref(text):
     provider, _separator, rest = text.partition("/")
     model, variant_separator, variant = rest.partition("#")
@@ -404,147 +380,6 @@ def parse_model_ref(text):
     if "#" in variant:
         die(f"model reference '{text}' has more than one variant")
     return ModelRef(provider, model, variant or None)
-
-
-def protocol_for_provider(name, provider):
-    provider_type = require_text(
-        provider.get("type"), f"opencode.providers.{name}.type"
-    ).lower()
-    if provider_type in BUILTIN_PROVIDERS:
-        return PROVIDER_PROTOCOLS[provider_type]
-    if provider_type in PROTOCOL_FORMATS:
-        return provider_type
-    protocol = optional_text(
-        provider.get("protocol"), f"opencode.providers.{name}.protocol"
-    )
-    if protocol is None:
-        die(
-            f"`opencode.providers.{name}` has custom type "
-            f"'{provider_type}' and no protocol"
-        )
-    normalized = protocol.lower()
-    if normalized not in PROTOCOL_FORMATS:
-        die(
-            f"`opencode.providers.{name}.protocol` is '{protocol}'. "
-            "Use openai, openai-compatible, anthropic, completions, "
-            "messages, or responses"
-        )
-    return normalized
-
-
-def provider_format(protocol):
-    return PROTOCOL_FORMATS[protocol]
-
-
-def model_definition(models, model_ref):
-    value = models.get(model_ref.model)
-    if value is None:
-        return {}
-    return require_object(value, model_path(model_ref))
-
-
-def model_variants(model, model_ref):
-    variants = model.get("variants")
-    if variants is None:
-        return {}
-    return require_object(variants, f"{model_path(model_ref)}.variants")
-
-
-def model_variant_bodies(model, model_ref):
-    variants = model_variants(model, model_ref)
-    if not variants:
-        die(f"`{model_path(model_ref)}` defines no variants")
-    bodies = {}
-    defaults = []
-    for name, value in variants.items():
-        if not isinstance(name, str) or not name:
-            die(
-                f"`{model_path(model_ref)}.variants` holds an "
-                "invalid variant name"
-            )
-        body = dict(
-            require_object(value, f"{model_path(model_ref)}.variants.{name}")
-        )
-        is_default = body.pop("default", False)
-        if not isinstance(is_default, bool):
-            die(
-                f"`{model_path(model_ref)}.variants.{name}.default` "
-                "must be a boolean"
-            )
-        if is_default:
-            defaults.append(name)
-        bodies[name] = body
-    if not defaults:
-        die(
-            f"`{model_path(model_ref)}.variants` has no variant marked "
-            "`default: true`"
-        )
-    if len(defaults) > 1:
-        names = ", ".join(defaults)
-        die(
-            f"`{model_path(model_ref)}.variants` marks more than one "
-            f"variant as default: {names}. Mark exactly one"
-        )
-    return defaults[0], bodies
-
-
-def upstream_model(model, model_ref):
-    value = optional_text(
-        model.get("upstream_model"),
-        f"{model_path(model_ref)}.upstream_model",
-    )
-    return value or model_ref.model
-
-
-def model_rates(model, model_ref):
-    value = model.get("rates")
-    if value is None:
-        return {}
-    rates = require_object(value, f"{model_path(model_ref)}.rates")
-    return rates
-
-
-def model_limits(model, model_ref):
-    value = model.get("limits")
-    if value is None:
-        return {}
-    return require_object(value, f"{model_path(model_ref)}.limits")
-
-
-def model_tags(model, model_ref):
-    value = model.get("tags")
-    if value is None:
-        return []
-    if not isinstance(value, list):
-        die(f"{model_path(model_ref)}.tags must be a list")
-    tags = []
-    for tag in value:
-        if not isinstance(tag, str) or not tag:
-            die(f"{model_path(model_ref)}.tags holds an invalid tag")
-        if tag not in tags:
-            tags.append(tag)
-    return tags
-
-
-def canonical_model_name(model, model_ref):
-    value = optional_text(
-        model.get("canonical_name"),
-        f"{model_path(model_ref)}.canonical_name",
-    )
-    if value is None:
-        return None
-    provider, separator, name = value.partition("/")
-    if not separator or not provider or not name:
-        die(
-            f"{model_path(model_ref)}.canonical_name must be "
-            "'<provider>/<model>'"
-        )
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", provider):
-        die(
-            f"{model_path(model_ref)}.canonical_name has an invalid "
-            "provider"
-        )
-    return provider, name
 
 
 def models_dev_thinking_tags(entry):
@@ -646,8 +481,8 @@ def opencode_provider_name(provider_name):
     return cap_name(f"{PUBLIC_PROVIDER}-{sanitize_target_part(provider_name)}")
 
 
-def backing_model_name(provider_display_name, public_name):
-    name = f"{public_name} ({provider_display_name})"
+def model_route_name(display_name, provider_display_name):
+    name = f"{display_name} ({provider_display_name})"
     name = re.sub(r"[*/#?]", "-", name)
     return cap_name(name)
 
@@ -761,6 +596,563 @@ class GatewayBuild:
         self.used_mcps = used_mcps
 
 
+@dataclass
+class ProviderModel:
+    key: str
+    upstream: str
+    display_name: str
+    format: str
+    base_url: str
+    package: str
+    compatibility: dict
+    reasoning: dict | None
+    capabilities: dict
+    modalities: dict
+    rates: dict
+    limits: dict
+    tags: list
+    provider_name: str = ""
+    provider_identity: str = ""
+    group_name: str = ""
+    backing_name: str = ""
+
+
+@dataclass
+class ProviderPlan:
+    name: str
+    canonical: str
+    display_name: str
+    api_key: str
+    models: list
+    groups: list
+
+
+def provider_canonical_name(provider_name, provider):
+    value = optional_text(
+        provider.get("canonical_name"),
+        f"opencode.providers.{provider_name}.canonical_name",
+    )
+    return value or provider_name
+
+
+def validate_provider(provider_name, provider_value):
+    if not MCP_NAME_PATTERN.fullmatch(provider_name):
+        die(
+            f"provider name '{provider_name}' is not a valid provider name"
+        )
+    provider = require_object(
+        provider_value, f"opencode.providers.{provider_name}"
+    )
+    require_text(
+        provider.get("api_key"), f"opencode.providers.{provider_name}.api_key"
+    )
+    optional_text(
+        provider.get("name"), f"opencode.providers.{provider_name}.name"
+    )
+    canonical = provider_canonical_name(provider_name, provider)
+    if not MCP_NAME_PATTERN.fullmatch(canonical):
+        die(
+            f"`opencode.providers.{provider_name}.canonical_name` is "
+            f"'{canonical}', which is not a valid provider name"
+        )
+    return provider
+
+
+def provider_api_package(api):
+    sdk = api.get("sdk")
+    if not isinstance(sdk, dict):
+        return None
+    for key in ("opencodeai", "aisdk"):
+        value = sdk.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def choose_model_api(entry):
+    apis = entry.get("api")
+    if not isinstance(apis, dict):
+        return None
+    candidates = []
+    recommended = entry.get("recommended_api")
+    if isinstance(recommended, str) and recommended in apis:
+        candidates.append(recommended)
+    candidates.extend(apis.keys())
+    for name in candidates:
+        if name not in MODEL_API_FORMATS:
+            continue
+        api = apis.get(name)
+        if not isinstance(api, dict):
+            continue
+        base_url = api.get("base_url")
+        if not isinstance(base_url, str) or not base_url:
+            continue
+        if "{" in base_url or "}" in base_url:
+            continue
+        if provider_api_package(api) is None:
+            continue
+        return name, api
+    return None
+
+
+def build_provider_model(key, entry):
+    model_id = entry.get("id")
+    if not isinstance(model_id, str) or not model_id:
+        model_id = key
+    if not isinstance(model_id, str) or not model_id:
+        return None
+    if any(character in model_id for character in "#*"):
+        log(
+            f"Warning: model '{key}' has an ID that OpenCode cannot use, "
+            "skipping it"
+        )
+        return None
+    api = choose_model_api(entry)
+    if api is None:
+        return None
+    api_name, api_entry = api
+    base_url = api_entry.get("base_url")
+    package = provider_api_package(api_entry)
+    if not isinstance(base_url, str) or not base_url or package is None:
+        return None
+    display_name = entry.get("name")
+    if not isinstance(display_name, str) or not display_name:
+        display_name = model_id
+    capabilities = entry.get("capabilities")
+    if not isinstance(capabilities, dict):
+        capabilities = {}
+    reasoning = capabilities.get("reasoning")
+    if not isinstance(reasoning, dict):
+        reasoning = None
+    modalities = entry.get("modalities")
+    if not isinstance(modalities, dict):
+        modalities = {}
+    return ProviderModel(
+        key=model_id,
+        upstream=model_id,
+        display_name=display_name,
+        format=MODEL_API_FORMATS[api_name],
+        base_url=base_url,
+        package=package,
+        compatibility=opencode_compatibility(api_entry),
+        reasoning=reasoning,
+        capabilities=capabilities,
+        modalities=modalities,
+        rates=normalize_rates(models_dev_rates(entry)),
+        limits=normalize_limits(models_dev_limits(entry)),
+        tags=models_dev_thinking_tags(entry),
+    )
+
+
+def load_provider_plan(paths, provider_name, provider):
+    canonical = provider_canonical_name(provider_name, provider)
+    data = models_dev_provider(paths, canonical)
+    if not isinstance(data, dict):
+        die(
+            f"cannot read the models.dev provider '{canonical}' for "
+            f"provider '{provider_name}'"
+        )
+    raw_models = data.get("models")
+    if not isinstance(raw_models, dict) or not raw_models:
+        die(
+            f"the models.dev provider '{canonical}' lists no models for "
+            f"provider '{provider_name}'"
+        )
+    shard_name = data.get("name")
+    if not isinstance(shard_name, str) or not shard_name:
+        shard_name = provider_name
+    display_name = (
+        optional_text(
+            provider.get("name"), f"opencode.providers.{provider_name}.name"
+        )
+        or shard_name
+    )
+    models = []
+    for key, value in raw_models.items():
+        if not isinstance(value, dict):
+            continue
+        if value.get("type") != "chat":
+            continue
+        model = build_provider_model(key, value)
+        if model is not None:
+            model.provider_name = provider_name
+            models.append(model)
+    if not models:
+        die(
+            f"the models.dev provider '{canonical}' has no chat model that "
+            f"the gateway can carry for provider '{provider_name}'"
+        )
+    log(
+        f"Provider '{provider_name}': {len(models)} models from "
+        f"models.dev '{canonical}'"
+    )
+    api_key = require_text(
+        provider.get("api_key"),
+        f"opencode.providers.{provider_name}.api_key",
+    )
+    groups = build_provider_groups(
+        provider_name, display_name, api_key, models
+    )
+    return ProviderPlan(
+        name=provider_name,
+        canonical=canonical,
+        display_name=display_name,
+        api_key=api_key,
+        models=models,
+        groups=groups,
+    )
+
+
+def build_provider_groups(provider_name, display_name, api_key, models):
+    groups = {}
+    for model in models:
+        key = (model.base_url, model.format)
+        groups.setdefault(key, []).append(model)
+    entries = []
+    for index, (key, group_models) in enumerate(groups.items(), 1):
+        base_url, group_format = key
+        name = cap_name(f"{sanitize_target_part(provider_name)}-{index}")
+        for model in group_models:
+            model.group_name = name
+            model.provider_identity = display_name
+        use_bearer = group_format != "messages" or api_key.startswith(
+            "sk-ant-oat"
+        )
+        if use_bearer:
+            credential_location = {
+                "header": {
+                    "name": "authorization",
+                    "prefix": "Bearer ",
+                }
+            }
+        else:
+            credential_location = {"header": {"name": "x-api-key"}}
+        defaults = {
+            "auth": {
+                "key": {
+                    "value": {
+                        "file": f"/run/oc-secrets/providers/{provider_name}"
+                    },
+                    "location": credential_location,
+                }
+            }
+        }
+        if group_format == "messages":
+            defaults["requestHeaders"] = {
+                "set": {ANTHROPIC_VERSION_HEADER: ANTHROPIC_VERSION}
+            }
+        entries.append(
+            {
+                "name": name,
+                "params": {"baseUrl": base_url},
+                "provider": {
+                    "custom": {
+                        "formats": [{"type": group_format}],
+                        "providerOverride": display_name,
+                    }
+                },
+                "defaults": defaults,
+            }
+        )
+    return entries
+
+
+COMPATIBILITY_FIELDS = {
+    "reasoning_field": "reasoningField",
+    "require_reasoning": "requireReasoning",
+    "max_tokens_field": "maxTokensField",
+    "require_finish_reason": "requireFinishReason",
+    "require_assistant_after_tool": "requireAssistantAfterTool",
+    "supports_prompt_cache_key": "supportsPromptCacheKey",
+    "stream_usage": "streamUsage",
+    "cache_format": "cacheFormat",
+    "require_signature": "requireSignature",
+    "supports_thinking_block_binding": "supportsThinkingBlockBinding",
+    "supports_effort_updates": "supportsEffortUpdates",
+    "supports_system_updates": "supportsSystemUpdates",
+    "media_input": "mediaInput",
+}
+COMPATIBILITY_ENUM_VALUES = {
+    "maxTokensField": frozenset({"max_completion_tokens", "max_tokens"}),
+    "cacheFormat": frozenset({"anthropic", "alibaba"}),
+    "mediaInput": frozenset({"assets", "state", "root"}),
+}
+
+
+def opencode_compatibility(api):
+    result = {}
+    source = api.get("compatibility")
+    if isinstance(source, dict):
+        for source_name, target_name in COMPATIBILITY_FIELDS.items():
+            if source_name not in source:
+                continue
+            value = source[source_name]
+            allowed = COMPATIBILITY_ENUM_VALUES.get(target_name)
+            if allowed is not None and value not in allowed:
+                continue
+            if isinstance(value, (bool, str)):
+                result[target_name] = value
+    capabilities = api.get("capabilities")
+    if isinstance(capabilities, dict):
+        if capabilities.get("effort_updates") is True:
+            result["supportsEffortUpdates"] = True
+        if capabilities.get("system_updates") is True:
+            result["supportsSystemUpdates"] = True
+    return result
+
+
+def opencode_reasoning(reasoning):
+    if not isinstance(reasoning, dict):
+        return None
+    if reasoning.get("supported") is False:
+        return None
+    result = {"supported": True}
+    if reasoning.get("toggle") is True:
+        result["toggle"] = True
+    effort = reasoning.get("effort")
+    if isinstance(effort, list):
+        values = [
+            value
+            for value in effort
+            if isinstance(value, str) and value and value != "default"
+        ]
+        if values:
+            result["effort"] = values
+    budget = reasoning.get("budget")
+    if isinstance(budget, dict):
+        value = {}
+        for key in ("min", "max"):
+            limit = budget.get(key)
+            if isinstance(limit, int) and not isinstance(limit, bool):
+                value[key] = limit
+        if value:
+            result["budget"] = value
+    return result
+
+
+def opencode_modality(value):
+    if value == "application/pdf":
+        return "pdf"
+    kind = value.split("/")[0]
+    if kind in ("text", "image", "audio", "video"):
+        return kind
+    return value
+
+
+def opencode_capabilities(model):
+    result = {}
+    reasoning = opencode_reasoning(model.reasoning)
+    if reasoning is not None:
+        result["reasoning"] = reasoning
+    tools = model.capabilities.get("tools")
+    if isinstance(tools, dict) and isinstance(tools.get("supported"), bool):
+        result["tools"] = tools["supported"]
+    temperature = model.capabilities.get("temperature")
+    if isinstance(temperature, bool):
+        result["temperature"] = temperature
+    inputs = model.modalities.get("input")
+    if isinstance(inputs, list):
+        values = [
+            opencode_modality(value)
+            for value in inputs
+            if isinstance(value, str) and value
+        ]
+        if values:
+            result["input"] = values
+    outputs = model.modalities.get("output")
+    if isinstance(outputs, list):
+        values = [
+            opencode_modality(value)
+            for value in outputs
+            if isinstance(value, str) and value
+        ]
+        if values:
+            result["output"] = values
+    return result
+
+
+def opencode_cost(rates):
+    if "input" not in rates or "output" not in rates:
+        return None
+    cost = {
+        "input": float(rates["input"]),
+        "output": float(rates["output"]),
+    }
+    cache = {}
+    if "cacheRead" in rates:
+        cache["read"] = float(rates["cacheRead"])
+    if "cacheWrite" in rates:
+        cache["write"] = float(rates["cacheWrite"])
+    if cache:
+        cost["cache"] = cache
+    return cost
+
+
+def claude_model_info(model_key):
+    first = re.search(
+        r"(?:claude-)?(opus|sonnet|haiku|fable|mythos)-(\d+)"
+        r"(?:[.-](\d+))?",
+        model_key,
+        re.IGNORECASE,
+    )
+    version = re.search(
+        r"claude-(\d+)(?:[.-](\d+))?-(opus|sonnet|haiku|fable|mythos)",
+        model_key,
+        re.IGNORECASE,
+    )
+    family = (first.group(1) if first else None) or (
+        version.group(3) if version else None
+    )
+    if family is None and "mythos-preview" in model_key.lower():
+        return {
+            "family": "mythos",
+            "major": 0,
+            "minor": 0,
+            "manual": False,
+            "always": True,
+            "opus45": False,
+        }
+    if family is None:
+        return None
+    family = family.lower()
+    major = int(
+        (first.group(2) if first else None)
+        or (version.group(1) if version else 0)
+    )
+    minor = int(
+        (first.group(3) if first else None)
+        or (version.group(2) if version else 0)
+        or 0
+    )
+    manual = (major == 3 and minor == 7) or (major == 4 and minor < 6)
+    always = family in ("fable", "mythos") or (
+        "mythos-preview" in model_key.lower()
+    )
+    return {
+        "family": family,
+        "major": major,
+        "minor": minor,
+        "manual": manual,
+        "always": always,
+        "opus45": family == "opus" and major == 4 and minor == 5,
+    }
+
+
+def model_variant_ids(model):
+    reasoning = model.reasoning
+    if not isinstance(reasoning, dict):
+        return []
+    if reasoning.get("supported") is False:
+        return []
+    package = model.package.lower()
+    ids = []
+
+    def add(value):
+        if (
+            isinstance(value, str)
+            and value
+            and value != "default"
+            and value not in ids
+        ):
+            ids.append(value)
+
+    def add_efforts():
+        effort = reasoning.get("effort")
+        if isinstance(effort, list):
+            for value in effort:
+                add(value)
+
+    has_toggle = reasoning.get("toggle") is True
+    has_budget = isinstance(reasoning.get("budget"), dict)
+
+    if "openai" in package:
+        add_efforts()
+        return ids
+
+    if "google" in package:
+        if has_toggle:
+            add("none")
+            add("thinking")
+        add_efforts()
+        if has_budget:
+            add("high")
+            add("max")
+        return ids
+
+    if "anthropic" not in package:
+        return ids
+
+    info = claude_model_info(model.key)
+    if info is not None and info["always"]:
+        add_efforts()
+        if not ids and has_budget:
+            add("high")
+            add("max")
+        return ids
+    if info is not None and info["manual"] and not info["opus45"]:
+        if has_toggle:
+            add("none")
+        if reasoning.get("effort") or has_budget:
+            add("high")
+            add("max")
+        elif has_toggle:
+            add("thinking")
+        return ids
+    if has_toggle:
+        add("none")
+    if reasoning.get("effort"):
+        add_efforts()
+    elif has_budget:
+        add("high")
+        add("max")
+    elif has_toggle:
+        add("thinking")
+    return ids
+
+
+def default_variant_id(model):
+    ids = model_variant_ids(model)
+    if not ids:
+        return None
+    reasoning = model.reasoning
+    default = reasoning.get("default") if isinstance(reasoning, dict) else None
+    if isinstance(default, dict) and default.get("type") == "effort":
+        value = default.get("value")
+        if isinstance(value, str) and value in ids:
+            return value
+    effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
+    if isinstance(effort, list):
+        for value in effort:
+            if isinstance(value, str) and value in ids:
+                return value
+    return ids[0]
+
+
+def provider_package(models):
+    counts = {}
+    for model in models:
+        counts[model.package] = counts.get(model.package, 0) + 1
+    return max(counts, key=counts.get)
+
+
+def find_provider_model(plan, model_text):
+    for model in plan.models:
+        if model.key == model_text:
+            return model
+    matches = [
+        model for model in plan.models if model.display_name == model_text
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        keys = ", ".join(sorted(model.key for model in matches))
+        die(
+            f"model '{model_text}' of provider '{plan.name}' is ambiguous: "
+            f"{keys}. Use the model ID"
+        )
+    die(f"model '{model_text}' of provider '{plan.name}' does not exist")
+
+
 def build_gateway(paths, opencode):
     gateway = require_object(opencode.get("gateway"), "opencode.gateway")
     profiles = profile_names(opencode)
@@ -769,24 +1161,9 @@ def build_gateway(paths, opencode):
     )
     mcps = optional_object(opencode.get("mcps"), "opencode.mcps")
 
-    provider_display_names = {}
-    display_name_owners = {}
     opencode_provider_owners = {}
     for provider_name, provider_value in providers.items():
-        provider = require_object(
-            provider_value, f"opencode.providers.{provider_name}"
-        )
-        display_name = require_text(
-            provider.get("name"), f"opencode.providers.{provider_name}.name"
-        )
-        other_display_name = display_name_owners.get(display_name)
-        if other_display_name is not None:
-            die(
-                f"providers '{other_display_name}' and '{provider_name}' "
-                f"share the name '{display_name}'"
-            )
-        display_name_owners[display_name] = provider_name
-        provider_display_names[provider_name] = display_name
+        validate_provider(provider_name, provider_value)
         opencode_provider = opencode_provider_name(provider_name)
         other_provider = opencode_provider_owners.get(opencode_provider)
         if other_provider is not None:
@@ -795,17 +1172,6 @@ def build_gateway(paths, opencode):
                 f"share the OpenCode provider ID '{opencode_provider}'"
             )
         opencode_provider_owners[opencode_provider] = provider_name
-        provider_models = optional_object(
-            provider.get("models"),
-            f"opencode.providers.{provider_name}.models",
-        )
-        if not provider_models:
-            die(f"`opencode.providers.{provider_name}` defines no models")
-        for model_name in provider_models:
-            model_ref = ModelRef(provider_name, model_name, None)
-            definition = model_definition(provider_models, model_ref)
-            model_display_name(definition, model_ref)
-            model_variant_bodies(definition, model_ref)
 
     ui_user = require_text(gateway.get("ui_user"), "opencode.gateway.ui_user")
     ui_password = require_text(
@@ -844,13 +1210,27 @@ def build_gateway(paths, opencode):
         for mcp_name in profile_mcp_names(profile, name):
             used_mcps.add(mcp_name)
 
-    provider_defs = {}
+    provider_plans = {}
     for name in sorted(used_providers):
         provider = providers.get(name)
         if provider is None:
             die(f"`opencode.providers.{name}` does not exist")
-        provider = require_object(provider, f"opencode.providers.{name}")
-        provider_defs[name] = provider
+        provider_plans[name] = load_provider_plan(
+            paths,
+            name,
+            require_object(provider, f"opencode.providers.{name}"),
+        )
+
+    display_name_owners = {}
+    for name in sorted(provider_plans):
+        display_name = provider_plans[name].display_name
+        other_provider = display_name_owners.get(display_name)
+        if other_provider is not None:
+            die(
+                f"providers '{other_provider}' and '{name}' share the name "
+                f"'{display_name}'. Set `name` on one of them"
+            )
+        display_name_owners[display_name] = name
 
     mcp_defs = {}
     for name in sorted(used_mcps):
@@ -861,23 +1241,11 @@ def build_gateway(paths, opencode):
 
     secrets = {}
     provider_entries = []
-    for name in sorted(provider_defs):
-        provider = provider_defs[name]
-        protocol = protocol_for_provider(name, provider)
-        api_key = require_text(
-            provider.get("api_key"), f"opencode.providers.{name}.api_key"
-        )
+    for name in sorted(provider_plans):
+        plan = provider_plans[name]
         secret_path = os.path.join(paths.provider_secrets_dir, name)
-        secrets[secret_path] = api_key
-        container_secret_path = f"/run/oc-secrets/providers/{name}"
-        entry = build_provider_entry(
-            name,
-            provider,
-            protocol,
-            container_secret_path,
-            provider_display_names[name],
-        )
-        provider_entries.append(entry)
+        secrets[secret_path] = plan.api_key
+        provider_entries.extend(plan.groups)
 
     for name in sorted(mcp_defs):
         mcp = mcp_defs[name]
@@ -905,108 +1273,69 @@ def build_gateway(paths, opencode):
     mcp_targets = []
     authorization_rules = []
 
+    virtual_model_names = set()
+    for plan in provider_plans.values():
+        for model in plan.models:
+            virtual_model_names.add(model.key)
+
     model_details = {}
-    provider_model_names = {}
-    backing_name_owners = {}
-    for provider_name in sorted(provider_defs):
-        provider = provider_defs[provider_name]
-        provider_models = optional_object(
-            provider.get("models"),
-            f"opencode.providers.{provider_name}.models",
-        )
-        for model_name in provider_models:
-            model_ref = ModelRef(provider_name, model_name, None)
-            definition = model_definition(provider_models, model_ref)
-            default_variant, variant_bodies = model_variant_bodies(
-                definition, model_ref
-            )
-            public_name = model_display_name(definition, model_ref)
-            provider_names_for_models = provider_model_names.setdefault(
-                provider_name, {}
-            )
-            other_model = provider_names_for_models.get(public_name)
-            if other_model is not None:
+    route_name_owners = {}
+    for provider_name in sorted(provider_plans):
+        plan = provider_plans[provider_name]
+        for model in plan.models:
+            if (provider_name, model.key) in model_details:
                 die(
-                    f"models '{provider_name}/{other_model}' and "
-                    f"'{provider_name}/{model_name}' share the model name "
-                    f"'{public_name}'"
+                    f"provider '{provider_name}' lists the model "
+                    f"'{model.key}' more than once"
                 )
-            provider_names_for_models[public_name] = model_name
-            backing_name = backing_model_name(
-                provider_display_names[provider_name], public_name
+            route_name = model_route_name(
+                model.display_name, plan.display_name
             )
-            other_backing = backing_name_owners.get(backing_name)
-            if other_backing is not None:
+            if (
+                route_name in route_name_owners
+                or route_name in virtual_model_names
+            ):
+                route_name = model_route_name(
+                    f"{model.display_name} {model.key}",
+                    plan.display_name,
+                )
+            if (
+                route_name in route_name_owners
+                or route_name in virtual_model_names
+            ):
                 die(
-                    f"models '{other_backing[0]}/{other_backing[1]}' and "
-                    f"'{provider_name}/{model_name}' share the gateway "
-                    f"model name '{backing_name}'"
+                    f"model '{provider_name}/{model.key}' cannot get a "
+                    f"gateway model name that avoids the virtual model "
+                    f"names"
                 )
-            backing_name_owners[backing_name] = (provider_name, model_name)
-            upstream = upstream_model(definition, model_ref)
-            defaults = definition.get("params") or {}
-            defaults = require_object(
-                defaults,
-                f"{model_path(model_ref)}.params",
-            )
+            model.backing_name = route_name
+            route_name_owners[route_name] = (provider_name, model.key)
             model_entry = {
-                "id": backing_name,
-                "name": backing_name,
-                "displayName": backing_name,
+                "id": model.backing_name,
+                "name": model.backing_name,
+                "displayName": model.backing_name,
                 "visibility": "internal",
-                "provider": {
-                    "reference": provider_display_names[provider_name]
-                },
-                "finalTransformation": {"model": cel_text(upstream)},
+                "provider": {"reference": model.group_name},
+                "finalTransformation": {"model": cel_text(model.upstream)},
             }
-            if defaults:
-                model_entry["defaults"] = defaults
             models_entries.append(model_entry)
-            rates = normalize_rates(model_rates(definition, model_ref))
-            limits = normalize_limits(model_limits(definition, model_ref))
-            tags = model_tags(definition, model_ref)
-            canonical = canonical_model_name(definition, model_ref)
-            catalog_entry = models_dev_entry(paths, canonical)
-            if catalog_entry is not None:
-                for tag in models_dev_thinking_tags(catalog_entry):
-                    if tag not in tags:
-                        tags.append(tag)
-                # The model settings win. A missing part comes from the
-                # catalog entry of the canonical model.
-                if not rates:
-                    rates = normalize_rates(
-                        models_dev_rates(catalog_entry)
-                    )
-                if not limits:
-                    limits = normalize_limits(
-                        models_dev_limits(catalog_entry)
-                    )
-            model_details[(provider_name, model_name)] = {
-                "model_ref": model_ref,
-                "definition": definition,
-                "public_name": public_name,
-                "backing_name": backing_name,
-                "default_variant": default_variant,
-                "variant_bodies": variant_bodies,
-                "rates": rates,
-                "limits": limits,
-            }
-            if rates or limits:
+            model_details[(provider_name, model.key)] = model
+            if model.rates or model.limits:
                 add_catalog_entry(
                     catalog,
-                    provider_display_names[provider_name],
-                    upstream,
-                    rates,
-                    limits,
+                    model.provider_identity,
+                    model.upstream,
+                    model.rates,
+                    model.limits,
                 )
-            if tags:
+            if model.tags:
                 add_catalog_entry(
                     catalog,
-                    provider_display_names[provider_name],
-                    backing_name,
+                    model.provider_identity,
+                    model.backing_name,
                     {},
                     {},
-                    tags,
+                    model.tags,
                 )
 
     for name, value in profiles.items():
@@ -1021,50 +1350,38 @@ def build_gateway(paths, opencode):
         )
         exposed_models = {}
         for provider_name in provider_names:
-            provider = provider_defs[provider_name]
-            provider_models = optional_object(
-                provider.get("models"),
-                f"opencode.providers.{provider_name}.models",
-            )
-            if not provider_models:
-                die(
-                    f"`opencode.profiles.{name}.providers` lists provider "
-                    f"'{provider_name}', which defines no models under "
-                    f"`opencode.providers.{provider_name}.models`"
-                )
-            for model_name in provider_models:
-                detail = model_details[(provider_name, model_name)]
-                public_name = detail["public_name"]
-                exposed_models.setdefault(public_name, []).append(detail)
+            provider_plan = provider_plans.get(provider_name)
+            if provider_plan is None:
+                die(f"`opencode.providers.{provider_name}` does not exist")
+            for model in provider_plan.models:
+                exposed_models.setdefault(model.key, []).append(model)
 
-        default_detail = model_details.get(
-            (default_ref.provider, default_ref.model)
-        )
-        if default_detail is None:
+        if default_ref.provider not in provider_plans:
             die(
-                f"model '{default_ref.model}' of provider "
-                f"'{default_ref.provider}' is not listed under "
-                f"`opencode.providers.{default_ref.provider}.models`"
+                f"`opencode.providers.{default_ref.provider}` does not exist"
             )
-        default_public_name = default_detail["public_name"]
-        default_model_variant = default_detail["default_variant"]
-        default_variant_bodies = default_detail["variant_bodies"]
-        if default_ref.variant is None:
-            startup_variant = default_model_variant
-        elif default_ref.variant in default_variant_bodies:
+        default_model = find_provider_model(
+            provider_plans[default_ref.provider], default_ref.model
+        )
+        default_public_name = default_model.key
+        variant_ids = model_variant_ids(default_model)
+        if default_ref.variant is not None:
+            if default_ref.variant not in variant_ids:
+                available = ", ".join(variant_ids) or "none"
+                die(
+                    f"model '{default_model.key}' of provider "
+                    f"'{default_ref.provider}' has no variant "
+                    f"'{default_ref.variant}'. Available: {available}"
+                )
             startup_variant = default_ref.variant
         else:
-            available = ", ".join(default_variant_bodies)
-            die(
-                f"model '{default_ref.model}' of provider "
-                f"'{default_ref.provider}' has no variant "
-                f"'{default_ref.variant}'. Available: {available}"
-            )
+            startup_variant = default_variant_id(default_model)
 
         for public_name, details in exposed_models.items():
             for detail in details:
-                model_ref = detail["model_ref"]
-                opencode_provider = opencode_provider_name(model_ref.provider)
+                opencode_provider = opencode_provider_name(
+                    detail.provider_name
+                )
                 when = (
                     f"apiKey.owner == {cel_text(name)} && "
                     f"request.headers["
@@ -1074,13 +1391,13 @@ def build_gateway(paths, opencode):
                 virtual_targets.setdefault(public_name, []).append(
                     {
                         "when": when,
-                        "model": detail["backing_name"],
+                        "model": detail.backing_name,
                     }
                 )
             virtual_targets.setdefault(public_name, []).append(
                 {
                     "when": f"apiKey.owner == {cel_text(name)}",
-                    "model": details[0]["backing_name"],
+                    "model": details[0].backing_name,
                 }
             )
 
@@ -1109,38 +1426,25 @@ def build_gateway(paths, opencode):
                 )
 
         client_providers = {}
-        for public_name, details in exposed_models.items():
-            for detail in details:
-                model_ref = detail["model_ref"]
-                opencode_provider = opencode_provider_name(model_ref.provider)
-                entry = client_providers.get(opencode_provider)
-                if entry is None:
-                    entry = {
-                        "name": provider_display_names[model_ref.provider],
-                        "package": OPENCODE_PACKAGE,
-                        "settings": {
-                            "baseURL": (
-                                f"http://agentgateway:{GATEWAY_PORT}/v1"
-                            )
-                        },
-                        "headers": {
-                            "Authorization": (
-                                "Bearer {env:AGENT_GATEWAY_TOKEN}"
-                            ),
-                            OPENCODE_PROVIDER_HEADER: opencode_provider,
-                        },
-                        "models": {},
-                    }
-                    client_providers[opencode_provider] = entry
-                entry["models"][public_name] = build_model_config(
-                    public_name,
-                    model_ref,
-                    detail["definition"],
-                    detail["default_variant"],
-                    detail["variant_bodies"],
-                    detail["rates"],
-                    detail["limits"],
-                )
+        for provider_name in provider_names:
+            provider_plan = provider_plans[provider_name]
+            opencode_provider = opencode_provider_name(provider_name)
+            entry = {
+                "name": provider_plan.display_name,
+                "canonical": provider_plan.canonical,
+                "package": provider_package(provider_plan.models),
+                "settings": {
+                    "baseURL": f"http://agentgateway:{GATEWAY_PORT}/v1"
+                },
+                "headers": {
+                    "Authorization": "Bearer {env:AGENT_GATEWAY_TOKEN}",
+                    OPENCODE_PROVIDER_HEADER: opencode_provider,
+                },
+                "models": {},
+            }
+            for model in provider_plan.models:
+                entry["models"][model.key] = build_model_config(model)
+            client_providers[opencode_provider] = entry
         plan = build_client_plan(
             name,
             opencode_provider_name(default_ref.provider),
@@ -1290,75 +1594,6 @@ def profile_provider_names(profile, name, default_provider):
             f"`opencode.profiles.{name}.providers`"
         )
     return names
-
-
-def build_provider_entry(
-    provider_name, provider, protocol, secret_path, gateway_name
-):
-    provider_type = require_text(
-        provider.get("type"), f"opencode.providers.{provider_name}.type"
-    ).lower()
-    params = provider.get("params")
-    if params is None:
-        params = {}
-    else:
-        params = require_object(
-            params, f"opencode.providers.{provider_name}.params"
-        )
-    defaults = dict(params)
-    defaults.pop("apiKey", None)
-    defaults.pop("baseUrl", None)
-    connection = {"apiKey": {"file": secret_path}}
-    base_url = optional_text(
-        provider.get("base_url"),
-        f"opencode.providers.{provider_name}.base_url",
-    )
-    if base_url is None:
-        base_url = BUILTIN_BASE_URLS.get(provider_type)
-        if base_url is None:
-            die(
-                f"`opencode.providers.{provider_name}.base_url` is required "
-                "for a custom provider"
-            )
-    connection["baseUrl"] = base_url
-    formats = BUILTIN_FORMATS.get(provider_type)
-    if formats is None:
-        formats = (provider_format(protocol),)
-    entry = {
-        "name": gateway_name,
-        "provider": {
-            "custom": {
-                "formats": [{"type": format} for format in formats],
-                "providerOverride": gateway_name,
-            }
-        },
-        "params": connection,
-    }
-    provider_defaults = {}
-    if defaults:
-        provider_defaults["defaults"] = defaults
-    if "messages" in formats:
-        # The Messages API requires a version header on every request.
-        provider_defaults["requestHeaders"] = {
-            "set": {ANTHROPIC_VERSION_HEADER: ANTHROPIC_VERSION}
-        }
-    if provider_defaults:
-        entry["defaults"] = provider_defaults
-    return entry
-
-
-def model_display_name(definition, model_ref):
-    name = require_text(
-        definition.get("name"),
-        f"{model_path(model_ref)}.name",
-    )
-    for character in ("/", "#", "*"):
-        if character in name:
-            die(
-                f"`{model_path(model_ref)}.name` must not contain "
-                f"'{character}'"
-            )
-    return name
 
 
 def add_catalog_entry(catalog, provider, model, rates, limits, tags=None):
@@ -1512,52 +1747,24 @@ def build_key_entry(
     return entry
 
 
-def build_model_config(
-    public_name,
-    model_ref,
-    definition,
-    default_variant,
-    variant_bodies,
-    rates,
-    limits,
-):
+def build_model_config(model):
+    gateway_url = f"http://agentgateway:{GATEWAY_PORT}/v1"
     model_config = {
-        "modelID": public_name,
-        "name": model_display_name(definition, model_ref),
+        "modelID": model.key,
+        "name": model.display_name,
+        "settings": {"baseURL": gateway_url},
     }
-    default_body = variant_bodies[default_variant]
-    if default_body:
-        model_config["body"] = default_body
-    variant_configs = []
-    for variant_name, variant_body in variant_bodies.items():
-        variant_config = {"id": variant_name}
-        if variant_body:
-            variant_config["body"] = variant_body
-        variant_configs.append(variant_config)
-    model_config["variants"] = variant_configs
-    model_config["capabilities"] = {
-        "reasoning": {
-            "supported": True,
-            "effort": [
-                variant_config["id"] for variant_config in variant_configs
-            ],
-        }
-    }
-    if limits:
-        model_config["limit"] = limits
-    cost = {}
-    if "input" in rates:
-        cost["input"] = float(rates["input"])
-    if "output" in rates:
-        cost["output"] = float(rates["output"])
-    cache = {}
-    if "cacheRead" in rates:
-        cache["read"] = float(rates["cacheRead"])
-    if "cacheWrite" in rates:
-        cache["write"] = float(rates["cacheWrite"])
-    if cache:
-        cost["cache"] = cache
-    if "input" in cost and "output" in cost:
+    if model.package:
+        model_config["package"] = model.package
+    capabilities = opencode_capabilities(model)
+    if capabilities:
+        model_config["capabilities"] = capabilities
+    if model.compatibility:
+        model_config["compatibility"] = model.compatibility
+    if model.limits:
+        model_config["limit"] = model.limits
+    cost = opencode_cost(model.rates)
+    if cost is not None:
         model_config["cost"] = cost
     return model_config
 
@@ -3131,26 +3338,6 @@ def write_agentgateway_version_cache(cache_path, today, version):
             os.unlink(temporary)
 
 
-def models_dev_entry(paths, canonical):
-    if canonical is None:
-        return None
-    provider, model = canonical
-    data = models_dev_provider(paths, provider)
-    if data is None:
-        return None
-    models = data.get("models")
-    if not isinstance(models, dict):
-        return None
-    entry = models.get(model)
-    if not isinstance(entry, dict):
-        log(
-            f"Warning: models.dev has no model '{model}' under "
-            f"provider '{provider}'"
-        )
-        return None
-    return entry
-
-
 def models_dev_rates(entry):
     # Returns the rates of a models.dev entry in the form that
     # `normalize_rates` reads. The entry holds text rates under `text`, with
@@ -3199,10 +3386,31 @@ def models_dev_cache_write_rate(write):
     write_5m = write.get("5m")
     if is_number(write_5m):
         return write_5m
+    shortest = None
+    for name, value in write.items():
+        if not is_number(value):
+            continue
+        minutes = cache_ttl_minutes(name)
+        if minutes is None:
+            continue
+        if shortest is None or minutes < shortest[0]:
+            shortest = (minutes, value)
+    if shortest is not None:
+        return shortest[1]
     for name in sorted(write):
         if is_number(write[name]):
             return write[name]
     return None
+
+
+def cache_ttl_minutes(name):
+    match = re.fullmatch(r"(\d+)([mh])", name)
+    if match is None:
+        return None
+    value = int(match.group(1))
+    if match.group(2) == "h":
+        value *= 60
+    return value
 
 
 def models_dev_limits(entry):

@@ -155,21 +155,13 @@
 # /         "on_budget": "Block"
 # /       },
 # /       "providers": {
-# /         "anthropic": {
-# /           "name": "Anthropic",
-# /           "type": "anthropic",
-# /           "api_key": "op://Vault/Anthropic/api-key",
-# /           "models": {
-# /             "claude-opus-5-5": {
-# /               "name": "Claude Opus 5.5",
-# /               "variants": {
-# /                 "xhigh": {
-# /                   "reasoning_effort": "xhigh",
-# /                   "default": true
-# /                 }
-# /               }
-# /             }
-# /           }
+# /         "opencode-go": {
+# /           "api_key": "op://Vault/OpenCode/api-key"
+# /         },
+# /         "orgname-anthropic": {
+# /           "name": "Anthropic (Orgname)",
+# /           "canonical_name": "anthropic",
+# /           "api_key": "op://Vault/Anthropic/api-key"
 # /         }
 # /       },
 # /       "mcps": {
@@ -184,8 +176,8 @@
 # /       "profiles": {
 # /         "username": {
 # /           "default": true,
-# /           "providers": ["anthropic"],
-# /           "model": "anthropic/claude-opus-5-5",
+# /           "providers": ["opencode-go", "orgname-anthropic"],
+# /           "model": "opencode-go/deepseek-v4.1-flash",
 # /           "mcps": ["github"],
 # /           "group": "username"
 # /         }
@@ -210,34 +202,23 @@
 # /   `ui_password` is a whole `op://` reference. The gateway publishes
 # /   the UI on `127.0.0.1:15000` and requires basic auth.
 # /
-# /   `opencode.providers.<name>` names a provider. `name` is the label
-# /   shown for the provider in the OpenCode and gateway UIs, and it must be
-# /   unique. `type` is a built-in type such as `openai` or `anthropic`, or
-# /   `custom`. A custom provider needs `base_url` and `protocol`. `api_key`
-# /   is a whole `op://` reference. The gateway reads the resolved value
-# /   from a watched file. `params` holds request defaults for the provider.
-# /   Every provider needs at least one model.
+# /   `opencode.providers.<name>` names a provider. The launcher reads
+# /   `api_key`, `name`, and `canonical_name`; any other field is ignored.
+# /   `api_key` is a whole `op://` reference. The gateway reads the resolved
+# /   value from a watched file. `name` is the label shown in the OpenCode
+# /   and gateway UIs, and it must be unique; without it, the launcher uses
+# /   the catalog name. `canonical_name` names the models.dev provider, and
+# /   without it the key of the object is the canonical name. The launcher
+# /   reads the provider's chat models, capabilities, rates, and limits
+# /   from models.dev, and sends them through the gateway. A profile
+# /   selects a provider by its key.
 # /
-# /   `opencode.providers.<name>.models.<model>` holds the model
-# /   settings. `name` is the label shown in the OpenCode and gateway UIs.
-# /   It must be unique within the provider, and it must not contain `/`,
-# /   `#`, or `*`. Two providers can use the same model `name`. The launcher
-# /   adds the provider `name` to the gateway backing model, and each
-# /   provider sends a header so the gateway can route the shared name.
-# /   `upstream_model` overrides the model ID that the gateway sends to the
-# /   provider. Every model needs at least one variant. `variants` maps a
-# /   variant, such as `xhigh`, to request parameters. Exactly one variant
-# /   must have `default: true`. OpenCode uses that variant when no other
-# /   variant is chosen. Every defined variant is available in the model
-# /   picker. A `#variant` on the profile model overrides the marked default
-# /   at startup. `rates` and `limits` override the built-in catalog.
-# /   `canonical_name` names the model in a public catalog as
-# /   `<provider>/<model>`, for example `anthropic/claude-opus-5-5`. The
-# /   launcher reads the model's thinking tags, rates, and limits from
-# /   models.dev. A `rates` or `limits` object of the model wins over the
-# /   catalog entry. `tags` adds explicit gateway capability tags, such as
-# /   `adaptive_thinking` or `legacy_thinking`. `params` holds request
-# /   defaults for the model.
+# /   A model is one chat model of the canonical provider. The profile
+# /   `model` part is the models.dev model ID, for example
+# /   `deepseek-v4.1-flash` or `claude-opus-5-5`. OpenCode chooses the
+# /   variants and the request bodies from its own provider implementation.
+# /   The profile `#variant` selects a startup variant. Without one, the
+# /   launcher uses the catalog default, or the first usable variant.
 # /
 # /   `opencode.mcps.<name>` names a remote MCP server. `url` is the
 # /   real URL. `header` is the exact header name, and `prefix` is the
@@ -271,18 +252,15 @@
 # /   A profile sets `providers` as a list of provider names, `model` in
 # /   `provider/model` or `provider/model#variant` form, `mcps` as a list
 # /   of MCP names, `group` for the analytics group, and `budget_usd` for
-# /   the monthly USD budget. The `model` part is the key under
-# /   `opencode.providers.<provider>.models`, not the model `name`.
-# /   The model picker shows every model and variant of every provider in
-# /   `providers`, grouped under that provider's `name`. Each model starts
-# /   on its marked default variant. A `#variant` on `model` overrides the
-# /   marked default at startup.
+# /   the monthly USD budget. The `model` part is the models.dev model ID
+# /   of the provider. The model picker shows every chat model of every
+# /   provider in `providers`, grouped under that provider's name. OpenCode
+# /   derives the variants from the model capabilities. A `#variant` on
+# /   `model` selects the startup variant.
 # /   Without `providers`, the profile uses only the provider of `model`.
 # /   `budget_window` and `on_budget` override the gateway defaults. An
-# /   unknown variant is an error. A profile does not override model
-# /   parameters or tool lists. Define another variant or another MCP entry
-# /   instead. The launcher infers the MCP tool permissions, so a profile
-# /   does not repeat them.
+# /   unknown variant is an error. The launcher infers the MCP tool
+# /   permissions, so a profile does not repeat them.
 # /
 # /   The launcher starts or reuses one gateway for every profile. It
 # /   writes the generated config and the secrets under
