@@ -10,23 +10,23 @@ the work.
 
 ## 1. Read the arguments
 
-This message ends with the arguments of the command. The arguments hold the
-task. A `--` separator can come after the task. If the separator is there, the
-text before it is the task, and the text after it holds additional instructions
-from the user.
+This message ends with the task to be executed. A `--` separator can come after
+the task. If the separator is there, the text before it is the task, and the
+text after it holds additional instructions from the user.
 
-If the task is empty, stop. Ask the user which task to implement. Ask directly
-in the chat. Do not use a tool to ask.
+If the task is empty, stop. Ask the user which task to implement.
 
 The task can be any of these items:
 
-- An item in an issue tracker.
-- A path to a file that describes a task.
-- Any other reference that describes a task.
+- A reference that describes a task, like an items in an issue tracker, of a
+  path to a file with a plan.
 - A description of a task written directly in the arguments.
 
 Read the task at its source. Do not guess its content. When the task is a
 description written directly in the arguments, the arguments are the source.
+The additional instructions can tell you information about the task, like how
+to get more details or in which repository the task should be execute. They are
+not to be shared with the new agent.
 
 ## 2. Decide what the new agent needs
 
@@ -39,32 +39,20 @@ canonical reference. Example prompts:
 - `Implement COMMS-2718.`
 - `Implement https://github.com/org/repo/issues/123.`
 
-When the user writes the task description directly in the arguments, put the
-description in the prompt. Keep the words of the user. Example prompt:
-
-- `Implement this task: <description text>.`
+When the user writes the task description directly instead of providing a
+reference, pass it on to the new agent. You're allowed to rephrase it if that
+would improve how it is described.
 
 If the task is incomplete, let the new agent do all the research, ask the
-questions, etc. Do not put the steps of the work in the prompt. The new agent
-plans the work.
+questions, etc. Do not put steps of the work in the prompt. The new agent plans
+the work.
 
-You only pass additional information to the new agent if the user asked for it
-in the additional instructions.
-
-## 3. Resolve the additional instructions
-
-Additional instructions can be for you or for the new agent.
-
-- An instruction about the base branch is for you. Use it in section 5.
-- Pass every other instruction to the new agent unchanged. Drop an instruction
-  that contradicts the task.
-
-## 4. Choose a branch name
+## 3. Choose a branch name
 
 Choose one branch name for the worktree. Follow the branch naming rule in the
 global instructions.
 
-## 5. Start the new agent
+## 4. Start the new agent
 
 Run `ai_worktree_task` to start the new agent. The command uses the current
 directory, so change to the repository where the worktree needs to be in for
@@ -86,7 +74,7 @@ Follow these rules:
 - Use `--base <ref>` only when the user asked for a specific base branch in the
   additional instructions.
 
-## 6. Report
+## 5. Report
 
 Report the worktree path, the tmux window name, and the branch name. Report the
 base ref when you used one. Report the prompt that you passed to the new agent.
