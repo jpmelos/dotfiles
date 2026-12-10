@@ -3,91 +3,107 @@ set -euo pipefail
 trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 
 # Rename files only inside the current repository and outside `jpenv-bin`.
-# Links are not resolved because the operation applies to the link itself.
+# The repository root is the nearest parent with a `.git` entry, found by
+# reading the filesystem, so Git variables cannot move it. The directory of
+# every path is resolved physically, so a link cannot move the operation out
+# of the repository. The last component stays a link, except when `mv`
+# follows a directory.
 
-repo_root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${repo_root:-}" ]; then
+find_repo_root() {
+    local directory
+    directory="$(pwd -P)" || return 1
+    while :; do
+        if [ -e "$directory/.git" ] || [ -L "$directory/.git" ]; then
+            if [ "$directory" = "/" ]; then
+                echo "Error: refusing a repository root of /." >&2
+                return 1
+            fi
+            printf '%s\n' "$directory"
+            return 0
+        fi
+        if [ "$directory" = "/" ]; then
+            return 1
+        fi
+        directory="${directory%/*}"
+        if [ -z "$directory" ]; then
+            directory="/"
+        fi
+    done
+}
+
+repo_root="$(find_repo_root)" || {
     echo "Error: not inside a git repository." >&2
     exit 1
-fi
-if [ "$repo_root" != "/" ]; then
-    repo_root="${repo_root%/}"
-fi
+}
 
-canonical_abs_path() {
-    local input_path="${1:-}"
-    local combined_path
-    local rest
-    local -a path_stack=()
-    local component
-    local result
-    local part
-    if [ -z "$input_path" ]; then
-        echo "Error: empty path." >&2
+resolve_directory() {
+    local directory="$1"
+    local original_path="$2"
+    local resolved_directory
+    if ! resolved_directory="$(cd -P -- "$directory" 2>/dev/null \
+        && pwd -P)"; then
+        echo "Error: cannot resolve the directory of" \
+            "$original_path." >&2
         return 1
     fi
-    if [[ "$input_path" == /* ]]; then
-        combined_path="$input_path"
-    else
-        combined_path="${PWD:-$(pwd)}/$input_path"
-    fi
-    if [ "$combined_path" != "/" ]; then
-        combined_path="${combined_path%/}"
-    fi
-    rest="${combined_path#/}"
-    while [ -n "$rest" ]; do
-        if [[ "$rest" == */* ]]; then
-            component="${rest%%/*}"
-            rest="${rest#*/}"
-        else
-            component="$rest"
-            rest=""
-        fi
-        case "$component" in
-            ""|".")
-                continue
-                ;;
-            "..")
-                if [ "${#path_stack[@]}" -gt 0 ]; then
-                    unset "path_stack[$((${#path_stack[@]}-1))]"
-                fi
-                ;;
-            *)
-                path_stack+=("$component")
-                ;;
-        esac
-    done
-    if [ "${#path_stack[@]}" -eq 0 ]; then
-        printf '/\n'
-    else
-        result=""
-        for part in "${path_stack[@]}"; do
-            result="$result/$part"
-        done
-        printf '%s\n' "$result"
-    fi
+    printf '%s\n' "$resolved_directory"
 }
 
 check_path() {
     local original_path="${1:-}"
+    local follow_directory="${2:-false}"
+    local path="$original_path"
+    local had_trailing_slash=false
+    local directory
+    local last
+    local resolved_directory
     local absolute_path
-    absolute_path="$(canonical_abs_path "$original_path")" || exit 1
+    if [ -z "$path" ]; then
+        echo "Error: empty path." >&2
+        exit 1
+    fi
+    if [ "$path" != "/" ] && [ "${path%/}" != "$path" ]; then
+        had_trailing_slash=true
+        while [ "${path%/}" != "$path" ]; do
+            path="${path%/}"
+        done
+    fi
+    if [[ "$path" == */* ]]; then
+        directory="${path%/*}"
+        last="${path##*/}"
+        if [ -z "$directory" ]; then
+            directory="/"
+        fi
+    else
+        directory="."
+        last="$path"
+    fi
+    resolved_directory="$(resolve_directory "$directory" "$original_path")" \
+        || exit 1
+    if [ "$resolved_directory" = "/" ]; then
+        absolute_path="/$last"
+    else
+        absolute_path="$resolved_directory/$last"
+    fi
+    if [ "$last" = "." ] || [ "$last" = ".." ]; then
+        absolute_path="$(resolve_directory \
+            "$absolute_path" "$original_path")" || exit 1
+    elif [ "$had_trailing_slash" = true ] \
+        || { [ "$follow_directory" = true ] && [ -d "$absolute_path" ]; }; then
+        absolute_path="$(resolve_directory \
+            "$absolute_path" "$original_path")" || exit 1
+    fi
     if [ "$absolute_path" = "$repo_root" ]; then
         echo "Error: refusing to operate on repository" \
             "root: $original_path" >&2
         exit 1
     fi
-    if [ "$repo_root" != "/" ]; then
-        if [[ "$absolute_path" != "$repo_root"/* ]]; then
-            echo "Error: refusing to operate outside" \
-                "repository ($repo_root): $original_path" >&2
-            exit 1
-        fi
+    if [[ "$absolute_path" != "$repo_root"/* ]]; then
+        echo "Error: refusing to operate outside" \
+            "repository ($repo_root): $original_path" >&2
+        exit 1
     fi
     local forbidden_prefix="$repo_root/jpenv-bin"
-    if [ "$repo_root" = "/" ]; then
-        forbidden_prefix="/jpenv-bin"
-    fi
     if [ "$absolute_path" = "$forbidden_prefix" ] \
         || [[ "$absolute_path" == "$forbidden_prefix"/* ]]; then
         echo "Error: refusing to operate inside jpenv-bin: $original_path" >&2
@@ -104,15 +120,15 @@ index=0
 while [ "$index" -lt "$#" ]; do
     current_arg="${arg_list[$index]}"
     if [ "$end_of_options" = true ]; then
-        check_path "$current_arg"
+        check_path "$current_arg" true
     elif [ "$current_arg" = "--" ]; then
         end_of_options=true
     elif [ "$current_arg" = "-" ]; then
-        check_path "$current_arg"
+        check_path "$current_arg" true
     elif [ "$current_arg" = "--target-directory" ]; then
         next_index=$((index + 1))
         if [ "$next_index" -lt "$#" ]; then
-            check_path "${arg_list[$next_index]}"
+            check_path "${arg_list[$next_index]}" true
             index=$((index + 1))
         fi
     elif [ "$current_arg" = "--suffix" ]; then
@@ -121,7 +137,7 @@ while [ "$index" -lt "$#" ]; do
             index=$((index + 1))
         fi
     elif [[ "$current_arg" == --target-directory=* ]]; then
-        check_path "${current_arg#--target-directory=}"
+        check_path "${current_arg#--target-directory=}" true
     elif [[ "$current_arg" == --* ]]; then
         :
     elif [[ "$current_arg" == -* ]]; then
@@ -133,11 +149,11 @@ while [ "$index" -lt "$#" ]; do
             if [ "$opt_char" = "t" ]; then
                 rest_chars="${cluster:$((char_pos + 1))}"
                 if [ -n "$rest_chars" ]; then
-                    check_path "$rest_chars"
+                    check_path "$rest_chars" true
                 else
                     next_index=$((index + 1))
                     if [ "$next_index" -lt "$#" ]; then
-                        check_path "${arg_list[$next_index]}"
+                        check_path "${arg_list[$next_index]}" true
                         index=$((index + 1))
                     fi
                 fi
@@ -155,7 +171,7 @@ while [ "$index" -lt "$#" ]; do
             char_pos=$((char_pos + 1))
         done
     else
-        check_path "$current_arg"
+        check_path "$current_arg" true
     fi
     index=$((index + 1))
 done
