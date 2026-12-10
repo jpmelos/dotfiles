@@ -224,7 +224,10 @@
 # /   real URL. `header` is the exact header name, and `prefix` is the
 # /   exact value prefix, such as `Bearer ` or `Sentry-Bearer `. Use an
 # /   empty prefix for a bare value. `token` is a whole `op://`
-# /   reference. An entry with no `token` uses OAuth.
+# /   reference. An entry with no `token` uses OAuth. `mcp_protocol`
+# /   selects the handshake with the upstream server: `initialize` or
+# /   `server_discover`. It defaults to `server_discover`. Use
+# /   `initialize` for a server that rejects the modern probe.
 # /
 # /   `oauth` holds the client settings for a remote OAuth server.
 # /   `client_id` is a pre-registered client ID. Without it, the helper
@@ -271,11 +274,12 @@
 # /   both with `bin/oc-gateway`. See its help for `status`, `logs`,
 # /   `logs --oauth`, `mcp-status`, `reload`, `prune`, and `backup`.
 # /
-# /   The provider blocks and the MCP block reach the container as JSON
+# /   The provider blocks and the MCP blocks reach the container as JSON
 # /   text in `OPENCODE_CONFIG_CONTENT`. They name
 # /   `{env:AGENT_GATEWAY_TOKEN}` instead of the key. The launcher sets
 # /   `AGENT_GATEWAY_TOKEN` in the environment of the container. The
 # /   agent sees `agentgateway:3000` for the models and for the MCP
+# /   endpoints. A profile with both handshakes gets one MCP entry per
 # /   endpoint. The origin enables only the providers whose IDs start with
 # /   `agentgateway`, so the model picker shows only the models of the
 # /   profile.
@@ -1693,14 +1697,18 @@ def use_gateway_model(auto_title, gateway_plan, profile):
 def build_config_content(profile_config, profile, gateway_plan):
     # Returns the OpenCode configuration of the profile as JSON text for
     # `OPENCODE_CONFIG_CONTENT`. The gateway plan holds the provider blocks
-    # and the MCP block, which name the gateway key through the environment.
+    # and the MCP blocks, which name the gateway key through the environment.
     content = {"model": gateway_plan["model"]}
     providers = gateway_plan.get("providers")
     if isinstance(providers, dict):
         content["providers"] = providers
-    mcp = gateway_plan.get("mcp")
-    if isinstance(mcp, dict):
-        content["mcp"] = {"servers": {GATEWAY_MCP_SERVER_NAME: mcp}}
+    mcps = gateway_plan.get("mcps")
+    if isinstance(mcps, dict) and mcps:
+        content["mcp"] = {"servers": mcps}
+    else:
+        mcp = gateway_plan.get("mcp")
+        if isinstance(mcp, dict):
+            content["mcp"] = {"servers": {GATEWAY_MCP_SERVER_NAME: mcp}}
     if profile_config.get("mcp_servers") is not None:
         log(
             f"Warning: the `mcp_servers` of profile '{profile}' is "

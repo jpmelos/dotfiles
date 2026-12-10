@@ -80,14 +80,14 @@
 # /   mcp-status [--profile <name>] [<name>]
 # /            Probe the MCP servers and print their status. Without a
 # /            name, probe every MCP of the profile. Without a profile,
-# /            probe every MCP in `opencode.mcps`. The command sends
-# /            `server/discover` first, like the gateway, then
-# /            `initialize` for a legacy server. It uses the token in
-# /            the gateway secret file, the saved OAuth token, or the
-# /            token from the configuration file. With `--profile`, it
-# /            also probes the gateway endpoint with that profile key.
-# /            The gateway does not need to run for the upstream probe.
-# /            The command exits with 1 when a server is not connected.
+# /            probe every MCP in `opencode.mcps`. Each MCP
+# /            `mcp_protocol` selects the handshake: `server_discover`
+# /            or `initialize`. The command uses the token in the
+# /            gateway secret file, the saved OAuth token, or the token
+# /            from the configuration file. With `--profile`, it also
+# /            probes the gateway endpoints with that profile key. The
+# /            gateway does not need to run for the upstream probe. The
+# /            command exits with 1 when a server is not connected.
 # /   prune    Delete old request logs, then compact the database. With
 # /            `--days 0`, delete every request log.
 # /   backup   Copy the SQLite database and the gateway files.
@@ -146,6 +146,7 @@ CONFIG_FILE_NAME = "config.yaml"
 DATABASE_FILE_NAME = "agentgateway.db"
 PUBLIC_PROVIDER = "agentgateway"
 OPENCODE_MCP_SERVER = "agentgateway"
+OPENCODE_MCP_INITIALIZE_SERVER = "agentgateway-initialize"
 OPENCODE_PROVIDER_HEADER = "X-OpenCode-Provider"
 UI_REALM = "agentgateway"
 DEFAULT_BUDGET_WINDOW = "30d"
@@ -162,6 +163,12 @@ OAUTH_HTTP_TIMEOUT_SECONDS = 30
 OAUTH_CHALLENGE_TIMEOUT_SECONDS = 5
 MCP_PROTOCOL_VERSION = "2025-11-25"
 MCP_MODERN_PROTOCOL_VERSION = "2026-07-28"
+MCP_PROTOCOL_INITIALIZE = "initialize"
+MCP_PROTOCOL_SERVER_DISCOVER = "server_discover"
+MCP_PROTOCOLS = frozenset(
+    {MCP_PROTOCOL_INITIALIZE, MCP_PROTOCOL_SERVER_DISCOVER}
+)
+DEFAULT_MCP_PROTOCOL = MCP_PROTOCOL_SERVER_DISCOVER
 MCP_DISCOVERY_REJECTION_CODES = frozenset({-32601, -32602, -32002})
 MCP_PROBE_TIMEOUT_SECONDS = 10
 MCP_PROBE_DETAIL_LIMIT = 200
@@ -510,30 +517,36 @@ def normalize_opencode_name(name):
     return re.sub(r"[^A-Za-z0-9_-]", "_", name)
 
 
-def opencode_tool_action(profile, mcp_name, tool_pattern):
+def opencode_tool_action(server_name, profile, mcp_name, tool_pattern):
     target = target_name(mcp_name, profile)
     if tool_pattern.endswith("*"):
         prefix = tool_pattern[:-1]
         gateway_prefix = f"{target}_{prefix}"
         normalized = normalize_opencode_name(gateway_prefix)
-        return f"{OPENCODE_MCP_SERVER}_{normalized}*"
+        return f"{server_name}_{normalized}*"
     gateway_tool = f"{target}_{tool_pattern}"
     normalized = normalize_opencode_name(gateway_tool)
-    return f"{OPENCODE_MCP_SERVER}_{normalized}"
+    return f"{server_name}_{normalized}"
 
 
-def opencode_permission(profile, mcp_name, tool_pattern):
+def opencode_permission(server_name, profile, mcp_name, tool_pattern):
     return {
-        "action": opencode_tool_action(profile, mcp_name, tool_pattern),
+        "action": opencode_tool_action(
+            server_name, profile, mcp_name, tool_pattern
+        ),
         "resource": "*",
         "effect": "allow",
     }
 
 
-def opencode_fast_permission(label, profile, mcp_name, tool_name):
+def opencode_fast_permission(
+    server_name, label, profile, mcp_name, tool_name
+):
     return {
         "name": label,
-        "action": opencode_tool_action(profile, mcp_name, tool_name),
+        "action": opencode_tool_action(
+            server_name, profile, mcp_name, tool_name
+        ),
         "resource": "*",
     }
 
@@ -1289,7 +1302,10 @@ def build_gateway(paths, opencode):
     catalog = {}
     plans = {}
     profile_public_models = {}
-    mcp_targets = []
+    mcp_targets = {
+        MCP_PROTOCOL_SERVER_DISCOVER: [],
+        MCP_PROTOCOL_INITIALIZE: [],
+    }
     authorization_rules = []
 
     virtual_model_names = set()
@@ -1421,6 +1437,11 @@ def build_gateway(paths, opencode):
             )
 
         profile_mcps = profile_mcp_names(profile, name)
+        profile_protocols = {
+            mcp_name: mcp_protocol(mcp_defs[mcp_name], mcp_name)
+            for mcp_name in profile_mcps
+        }
+        client_server_names = mcp_client_server_names(profile_protocols)
         inferred_permissions = []
         fast_permissions = []
         for mcp_name in profile_mcps:
@@ -1429,19 +1450,24 @@ def build_gateway(paths, opencode):
                 mcp_name, mcp
             )
             target = build_mcp_target(mcp_name, name, mcp, paths)
-            mcp_targets.append(target)
+            mcp_targets[profile_protocols[mcp_name]].append(target)
             authorization_rules.extend(
                 build_authorization_rules(
                     mcp_name, name, target["name"], all_tools
                 )
             )
+            server_name = client_server_names[mcp_name]
             for tool in allow_tools:
                 inferred_permissions.append(
-                    opencode_permission(name, mcp_name, tool)
+                    opencode_permission(
+                        server_name, name, mcp_name, tool
+                    )
                 )
             for label, tool in fast_entries:
                 fast_permissions.append(
-                    opencode_fast_permission(label, name, mcp_name, tool)
+                    opencode_fast_permission(
+                        server_name, label, name, mcp_name, tool
+                    )
                 )
 
         client_providers = {}
@@ -1470,6 +1496,7 @@ def build_gateway(paths, opencode):
             default_public_name,
             startup_variant,
             client_providers,
+            profile_protocols,
         )
         plan["permissions"] = inferred_permissions
         plan["fast_permissions"] = fast_permissions
@@ -1543,7 +1570,7 @@ def build_gateway(paths, opencode):
             "gateways": ["default"],
             "prefixMode": "always",
             "failureMode": "failClosed",
-            "targets": mcp_targets,
+            "targets": mcp_targets[MCP_PROTOCOL_SERVER_DISCOVER],
         },
         "ui": {
             "gateways": ["admin-ui"],
@@ -1556,6 +1583,13 @@ def build_gateway(paths, opencode):
             },
         },
     }
+    if mcp_targets[MCP_PROTOCOL_INITIALIZE]:
+        config["mcp"]["endpoints"] = [
+            {
+                "path": "/initialize/mcp",
+                "targets": mcp_targets[MCP_PROTOCOL_INITIALIZE],
+            }
+        ]
     if authorization_rules:
         config["mcp"]["policies"] = {
             "mcpAuthorization": {"rules": authorization_rules}
@@ -1589,6 +1623,44 @@ def profile_mcp_names(profile, name):
             die(f"`opencode.profiles.{name}.mcps` holds an invalid name")
         if item not in names:
             names.append(item)
+    return names
+
+
+def mcp_protocol(mcp, name):
+    value = mcp.get("mcp_protocol")
+    if value is None:
+        return DEFAULT_MCP_PROTOCOL
+    if not isinstance(value, str) or value not in MCP_PROTOCOLS:
+        die(
+            f"`opencode.mcps.{name}.mcp_protocol` must be "
+            "`initialize` or `server_discover`"
+        )
+    return value
+
+
+def mcp_client_server_names(protocols):
+    modern = any(
+        protocol == MCP_PROTOCOL_SERVER_DISCOVER
+        for protocol in protocols.values()
+    )
+    legacy = any(
+        protocol == MCP_PROTOCOL_INITIALIZE
+        for protocol in protocols.values()
+    )
+    names = {}
+    if modern:
+        for name, protocol in protocols.items():
+            if protocol == MCP_PROTOCOL_SERVER_DISCOVER:
+                names[name] = OPENCODE_MCP_SERVER
+    if legacy:
+        server_name = (
+            OPENCODE_MCP_INITIALIZE_SERVER
+            if modern
+            else OPENCODE_MCP_SERVER
+        )
+        for name, protocol in protocols.items():
+            if protocol == MCP_PROTOCOL_INITIALIZE:
+                names[name] = server_name
     return names
 
 
@@ -1788,19 +1860,45 @@ def build_model_config(model):
     return model_config
 
 
+def build_gateway_mcp(path, protocol):
+    return {
+        "type": "remote",
+        "url": f"http://agentgateway:{GATEWAY_PORT}{path}",
+        "headers": {"Authorization": "Bearer {env:AGENT_GATEWAY_TOKEN}"},
+        "oauth": False,
+        "protocol": protocol,
+    }
+
+
 def build_client_plan(
     profile,
     default_provider,
     default_public_name,
     default_variant,
     client_providers,
+    profile_protocols,
 ):
-    mcp = {
-        "type": "remote",
-        "url": f"http://agentgateway:{GATEWAY_PORT}/mcp",
-        "headers": {"Authorization": "Bearer {env:AGENT_GATEWAY_TOKEN}"},
-        "oauth": False,
-    }
+    server_names = mcp_client_server_names(profile_protocols)
+    mcps = {}
+    if any(
+        protocol == MCP_PROTOCOL_SERVER_DISCOVER
+        for protocol in profile_protocols.values()
+    ):
+        mcps[OPENCODE_MCP_SERVER] = build_gateway_mcp(
+            "/mcp", MCP_MODERN_PROTOCOL_VERSION
+        )
+    if any(
+        protocol == MCP_PROTOCOL_INITIALIZE
+        for protocol in profile_protocols.values()
+    ):
+        server_name = (
+            OPENCODE_MCP_INITIALIZE_SERVER
+            if OPENCODE_MCP_SERVER in mcps
+            else OPENCODE_MCP_SERVER
+        )
+        mcps[server_name] = build_gateway_mcp(
+            "/initialize/mcp", "legacy"
+        )
     model_ref_text = f"{default_provider}/{default_public_name}"
     if default_variant is not None:
         model_ref_text += f"#{default_variant}"
@@ -1808,7 +1906,8 @@ def build_client_plan(
         "profile": profile,
         "model": model_ref_text,
         "providers": client_providers,
-        "mcp": mcp,
+        "mcps": mcps,
+        "mcp_server_names": server_names,
         "key_file": f"{profile}",
     }
 
@@ -3050,6 +3149,7 @@ class McpProbe:
     token: str
     auth: str
     expires_at: datetime.datetime | None
+    protocol: str | None = None
 
 
 @dataclass
@@ -3158,6 +3258,7 @@ def read_oauth_probe_token(paths, name):
 def build_mcp_probe(paths, name, mcp, profiles):
     url = require_text(mcp.get("url"), f"opencode.mcps.{name}.url")
     validate_mcp_url(url)
+    protocol = mcp_protocol(mcp, name)
     header = (
         optional_text(mcp.get("header"), f"opencode.mcps.{name}.header")
         or "Authorization"
@@ -3183,6 +3284,7 @@ def build_mcp_probe(paths, name, mcp, profiles):
             token=token,
             auth="static",
             expires_at=None,
+            protocol=protocol,
         )
     token, expires_at = read_oauth_probe_token(paths, name)
     if not token:
@@ -3203,6 +3305,7 @@ def build_mcp_probe(paths, name, mcp, profiles):
         token=token,
         auth="oauth",
         expires_at=expires_at,
+        protocol=protocol,
     )
 
 
@@ -3527,7 +3630,40 @@ def mcp_discover_headers(probe):
     return headers
 
 
+def probe_mcp_initialize(probe):
+    try:
+        status, text, response_headers = mcp_probe_post(
+            probe.url,
+            mcp_probe_headers(probe),
+            mcp_initialize_body(),
+            MCP_PROBE_TIMEOUT_SECONDS,
+        )
+    except OAuthError as error:
+        return McpProbeResult(
+            name=probe.name,
+            profiles=probe.profiles,
+            auth=probe.auth,
+            status="unreachable",
+            http="-",
+            detail="initialize: " + str(error),
+        )
+    outcome, http, detail = mcp_initialize_outcome(probe, status, text)
+    session_id = header_value(response_headers, "mcp-session-id")
+    if 200 <= status < 300 and session_id:
+        mcp_terminate_probe_session(probe, session_id)
+    return McpProbeResult(
+        name=probe.name,
+        profiles=probe.profiles,
+        auth=probe.auth,
+        status=outcome,
+        http=http,
+        detail=detail,
+    )
+
+
 def probe_mcp(probe):
+    if probe.protocol == MCP_PROTOCOL_INITIALIZE:
+        return probe_mcp_initialize(probe)
     try:
         status, text, _ = mcp_probe_post(
             probe.url,
@@ -3545,41 +3681,20 @@ def probe_mcp(probe):
             detail="server/discover: " + str(error),
         )
     kind, result = mcp_discover_outcome(probe, status, text)
-    if kind != "legacy":
-        outcome, http, detail = result
+    if kind == "legacy":
+        _, http, discovery_detail = result
         return McpProbeResult(
             name=probe.name,
             profiles=probe.profiles,
             auth=probe.auth,
-            status=outcome,
+            status="rejected",
             http=http,
-            detail=detail,
+            detail=discovery_detail
+            + "; set `mcp_protocol` to `initialize` for this MCP",
         )
-    _, _, discovery_detail = result
-    try:
-        status, text, response_headers = mcp_probe_post(
-            probe.url,
-            mcp_probe_headers(probe),
-            mcp_initialize_body(),
-            MCP_PROBE_TIMEOUT_SECONDS,
-        )
-    except OAuthError as error:
-        return McpProbeResult(
-            name=probe.name,
-            profiles=probe.profiles,
-            auth=probe.auth,
-            status="unreachable",
-            http="-",
-            detail=f"{discovery_detail}; initialize: {error}",
-        )
-    outcome, http, detail = mcp_initialize_outcome(probe, status, text)
-    if outcome == "connected":
-        detail = f"legacy, {detail} ({discovery_detail})"
-    else:
-        detail = f"{discovery_detail}; initialize: {detail}"
-    session_id = header_value(response_headers, "mcp-session-id")
-    if 200 <= status < 300 and session_id:
-        mcp_terminate_probe_session(probe, session_id)
+    outcome, http, detail = result
+    if kind == "failed" and outcome in ("rejected", "not found"):
+        detail += "; set `mcp_protocol` to `initialize` for this MCP"
     return McpProbeResult(
         name=probe.name,
         profiles=probe.profiles,
@@ -3599,11 +3714,11 @@ def read_profile_key(paths, profile):
     return key or None
 
 
-def gateway_probe(paths, profile):
+def gateway_probe(paths, profile, server_name, path, protocol):
     state = container_state(paths)
     if state is None or not state.running or not state.address:
         return McpProbeResult(
-            name="agentgateway",
+            name=server_name,
             profiles=[profile],
             auth="key",
             status="stopped",
@@ -3613,7 +3728,7 @@ def gateway_probe(paths, profile):
     key = read_profile_key(paths, profile)
     if key is None:
         return McpProbeResult(
-            name="agentgateway",
+            name=server_name,
             profiles=[profile],
             auth="key",
             status="no key",
@@ -3621,14 +3736,15 @@ def gateway_probe(paths, profile):
             detail=f"run `bin/oc-gateway start --profile {profile}`",
         )
     return McpProbe(
-        name="agentgateway",
+        name=server_name,
         profiles=[profile],
-        url=f"http://{state.address}:{GATEWAY_PORT}/mcp",
+        url=f"http://{state.address}:{GATEWAY_PORT}{path}",
         header="Authorization",
         prefix="Bearer ",
         token=key,
         auth="key",
         expires_at=None,
+        protocol=protocol,
     )
 
 
@@ -3677,22 +3793,54 @@ def command_mcp_status(arguments):
     names, usage = select_probe_mcp_names(
         opencode, profile_name, mcp_name
     )
-    if not names and profile_name is None:
+    if not names:
         log("No MCP servers selected")
         return 0
     mcps = optional_object(opencode.get("mcps"), "opencode.mcps")
-    probes = []
-    results = {}
-    gateway_result = None
-    if profile_name is not None:
-        probe = gateway_probe(paths, profile_name)
-        if isinstance(probe, McpProbeResult):
-            gateway_result = probe
-        else:
-            probes.append(probe)
+    protocols = {}
     for name in names:
         mcp = require_object(mcps[name], f"opencode.mcps.{name}")
-        probe = build_mcp_probe(paths, name, mcp, usage.get(name, []))
+        protocols[name] = mcp_protocol(mcp, name)
+    probes = []
+    results = {}
+    gateway_results = []
+    if profile_name is not None:
+        modern = MCP_PROTOCOL_SERVER_DISCOVER in protocols.values()
+        legacy = MCP_PROTOCOL_INITIALIZE in protocols.values()
+        if modern:
+            probe = gateway_probe(
+                paths,
+                profile_name,
+                OPENCODE_MCP_SERVER,
+                "/mcp",
+                MCP_PROTOCOL_SERVER_DISCOVER,
+            )
+            if isinstance(probe, McpProbeResult):
+                gateway_results.append(probe)
+            else:
+                probes.append(probe)
+        if legacy:
+            server_name = (
+                OPENCODE_MCP_INITIALIZE_SERVER
+                if modern
+                else OPENCODE_MCP_SERVER
+            )
+            probe = gateway_probe(
+                paths,
+                profile_name,
+                server_name,
+                "/initialize/mcp",
+                MCP_PROTOCOL_INITIALIZE,
+            )
+            if isinstance(probe, McpProbeResult):
+                gateway_results.append(probe)
+            else:
+                probes.append(probe)
+    for name in names:
+        mcp = require_object(mcps[name], f"opencode.mcps.{name}")
+        probe = build_mcp_probe(
+            paths, name, mcp, usage.get(name, [])
+        )
         if isinstance(probe, McpProbeResult):
             results[name] = probe
         else:
@@ -3702,12 +3850,10 @@ def command_mcp_status(arguments):
         with ThreadPoolExecutor(max_workers=workers) as executor:
             for result in executor.map(probe_mcp, probes):
                 if result.auth == "key":
-                    gateway_result = result
+                    gateway_results.append(result)
                 else:
                     results[result.name] = result
-    ordered = [results[name] for name in names]
-    if gateway_result is not None:
-        ordered.insert(0, gateway_result)
+    ordered = gateway_results + [results[name] for name in names]
     print_mcp_status(ordered)
     connected = sum(
         1 for result in ordered if result.status == "connected"
