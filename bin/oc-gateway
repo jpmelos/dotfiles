@@ -962,6 +962,25 @@ def build_gateway(paths, opencode):
             if defaults:
                 model_entry["defaults"] = defaults
             models_entries.append(model_entry)
+            rates = normalize_rates(model_rates(definition, model_ref))
+            limits = normalize_limits(model_limits(definition, model_ref))
+            tags = model_tags(definition, model_ref)
+            canonical = canonical_model_name(definition, model_ref)
+            catalog_entry = models_dev_entry(paths, canonical)
+            if catalog_entry is not None:
+                for tag in models_dev_thinking_tags(catalog_entry):
+                    if tag not in tags:
+                        tags.append(tag)
+                # The model settings win. A missing part comes from the
+                # catalog entry of the canonical model.
+                if not rates:
+                    rates = normalize_rates(
+                        models_dev_rates(catalog_entry)
+                    )
+                if not limits:
+                    limits = normalize_limits(
+                        models_dev_limits(catalog_entry)
+                    )
             model_details[(provider_name, model_name)] = {
                 "model_ref": model_ref,
                 "definition": definition,
@@ -969,14 +988,9 @@ def build_gateway(paths, opencode):
                 "backing_name": backing_name,
                 "default_variant": default_variant,
                 "variant_bodies": variant_bodies,
+                "rates": rates,
+                "limits": limits,
             }
-            rates = normalize_rates(model_rates(definition, model_ref))
-            limits = normalize_limits(model_limits(definition, model_ref))
-            tags = model_tags(definition, model_ref)
-            canonical = canonical_model_name(definition, model_ref)
-            for tag in models_dev_tags(paths, canonical):
-                if tag not in tags:
-                    tags.append(tag)
             if rates or limits:
                 add_catalog_entry(
                     catalog,
@@ -1124,6 +1138,8 @@ def build_gateway(paths, opencode):
                     detail["definition"],
                     detail["default_variant"],
                     detail["variant_bodies"],
+                    detail["rates"],
+                    detail["limits"],
                 )
         plan = build_client_plan(
             name,
@@ -1497,10 +1513,14 @@ def build_key_entry(
 
 
 def build_model_config(
-    public_name, model_ref, definition, default_variant, variant_bodies
+    public_name,
+    model_ref,
+    definition,
+    default_variant,
+    variant_bodies,
+    rates,
+    limits,
 ):
-    limits = normalize_limits(model_limits(definition, model_ref))
-    rates = normalize_rates(model_rates(definition, model_ref))
     model_config = {
         "modelID": public_name,
         "name": model_display_name(definition, model_ref),
@@ -3111,24 +3131,93 @@ def write_agentgateway_version_cache(cache_path, today, version):
             os.unlink(temporary)
 
 
-def models_dev_tags(paths, canonical):
+def models_dev_entry(paths, canonical):
     if canonical is None:
-        return []
+        return None
     provider, model = canonical
     data = models_dev_provider(paths, provider)
     if data is None:
-        return []
+        return None
     models = data.get("models")
     if not isinstance(models, dict):
-        return []
+        return None
     entry = models.get(model)
     if not isinstance(entry, dict):
         log(
             f"Warning: models.dev has no model '{model}' under "
             f"provider '{provider}'"
         )
-        return []
-    return models_dev_thinking_tags(entry)
+        return None
+    return entry
+
+
+def models_dev_rates(entry):
+    # Returns the rates of a models.dev entry in the form that
+    # `normalize_rates` reads. The entry holds text rates under `text`, with
+    # the cache read rate under `input.cache.read`, and the cache write rate
+    # by time to live under `input.cache.write`.
+    cost = entry.get("cost")
+    if not isinstance(cost, dict):
+        return {}
+    text = cost.get("text")
+    if not isinstance(text, dict):
+        return {}
+    rates = {}
+    input_cost = text.get("input")
+    if isinstance(input_cost, dict):
+        price = input_cost.get("price")
+        if is_number(price):
+            rates["input"] = price
+        cache = input_cost.get("cache")
+        if isinstance(cache, dict):
+            cache_read = cache.get("read")
+            if is_number(cache_read):
+                rates["cache_read"] = cache_read
+            cache_write = models_dev_cache_write_rate(cache.get("write"))
+            if cache_write is not None:
+                rates["cache_write"] = cache_write
+    output_cost = text.get("output")
+    if isinstance(output_cost, dict):
+        price = output_cost.get("price")
+        if is_number(price):
+            rates["output"] = price
+        reasoning = output_cost.get("reasoning")
+        if is_number(reasoning):
+            rates["reasoning"] = reasoning
+    return rates
+
+
+def models_dev_cache_write_rate(write):
+    # Returns the cache write rate of a models.dev entry. A provider that
+    # names the rate by time to live holds an object with one price per time
+    # to live, and the gateway holds one rate, so use the shortest one, which
+    # is the default cache time to live.
+    if is_number(write):
+        return write
+    if not isinstance(write, dict):
+        return None
+    write_5m = write.get("5m")
+    if is_number(write_5m):
+        return write_5m
+    for name in sorted(write):
+        if is_number(write[name]):
+            return write[name]
+    return None
+
+
+def models_dev_limits(entry):
+    # Returns the limits of a models.dev entry in the form that
+    # `normalize_limits` reads. A limit that is not a positive integer is not
+    # a limit that the gateway can use, so it is left out.
+    limit = entry.get("limit")
+    if not isinstance(limit, dict):
+        return {}
+    limits = {}
+    for key in ("context", "input", "output"):
+        value = limit.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value:
+            limits[key] = value
+    return limits
 
 
 def models_dev_provider(paths, provider):

@@ -233,9 +233,11 @@
 # /   at startup. `rates` and `limits` override the built-in catalog.
 # /   `canonical_name` names the model in a public catalog as
 # /   `<provider>/<model>`, for example `anthropic/claude-opus-5-5`. The
-# /   launcher reads the model's thinking tags from models.dev. `tags`
-# /   adds explicit gateway capability tags, such as `adaptive_thinking`
-# /   or `legacy_thinking`. `params` holds request defaults for the model.
+# /   launcher reads the model's thinking tags, rates, and limits from
+# /   models.dev. A `rates` or `limits` object of the model wins over the
+# /   catalog entry. `tags` adds explicit gateway capability tags, such as
+# /   `adaptive_thinking` or `legacy_thinking`. `params` holds request
+# /   defaults for the model.
 # /
 # /   `opencode.mcps.<name>` names a remote MCP server. `url` is the
 # /   real URL. `header` is the exact header name, and `prefix` is the
