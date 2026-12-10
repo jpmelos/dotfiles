@@ -36,6 +36,11 @@
     {
       "action": "subagent",
       "resource": "*",
+      "effect": "deny"
+    },
+    {
+      "action": "subagent",
+      "resource": "general",
       "effect": "allow"
     },
     {
