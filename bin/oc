@@ -12,17 +12,17 @@
 # / Options:
 # /   --profile <name>  Profile to run as. Selects the
 # /                     `~/.local/share/opencode-<name>` directory, with its
-# /                     own login, history, and credentials, and the `env_map`,
-# /                     `env_values`, `auto_title`, `model`, `mcp_servers`,
-# /                     `permissions`, and `fast_permissions`
-# /                     of that profile in `~/config.json` (default: the
-# /                     first component below `~/devel` when that component
-# /                     is a key of `opencode.profiles`, and the default
-# /                     profile otherwise). The value must be the profile of
-# /                     the active project or the default profile. Only the
-# /                     default profile is allowed when the current directory
-# /                     is not inside a project. The profile also selects the
-# /                     projects that the container sees. See `Projects`
+# /                     own history, and the `providers`, `model`, `mcps`,
+# /                     `group`, and `budget_usd` of that profile in
+# /                     `~/config.json`
+# /                     (default: the first component below `~/devel` when
+# /                     that component is a key of `opencode.profiles`, and
+# /                     the default profile otherwise). The value must be the
+# /                     profile of the active project or the default
+# /                     profile. Only the default profile is allowed when the
+# /                     current directory is not inside a project. The
+# /                     profile also selects the projects that the container
+# /                     sees. See `Projects`
 # /   --channel <name>  OpenCode version to install in the image
 # /                     (default: `latest`). Accepts `latest` or a version
 # /                     such as `2.0.26`. The version is part of the image
@@ -133,52 +133,68 @@
 # /   rules.
 # /
 # / Configuration:
-# /   Reads the configuration file at `~/config.json` with API keys and
-# /   other configuration, through `jc get`. The file is required. See
-# /   `jc --help` for the rules on the file.
+# /   Reads the configuration file at `~/config.json` through
+# /   `jc get`. The file is required. See `jc --help` for its rules.
+# /   The provider keys and the MCP tokens live in an agentgateway
+# /   container. The agent gets one generated key for one profile, in
+# /   `AGENT_GATEWAY_TOKEN`, and no provider key and no MCP token.
 # /
 # /   The profile directory `~/.local/share/opencode-<name>` holds the
-# /   database of the profile, with its login, history, and credentials.
-# /   The container sees the directory at the same path. The directory
-# /   holds nothing else.
+# /   history of the profile. The container sees the directory at the
+# /   same path. It must hold no provider login and no MCP OAuth row.
 # /
 # /   Configuration format:
 # /   ```
 # /   {
 # /     "opencode": {
+# /       "gateway": {
+# /         "ui_user": "admin",
+# /         "ui_password": "op://Vault/Gateway/ui-password",
+# /         "retention_days": 30,
+# /         "budget_window": "30d",
+# /         "on_budget": "Block"
+# /       },
+# /       "providers": {
+# /         "anthropic": {
+# /           "name": "Anthropic",
+# /           "type": "anthropic",
+# /           "api_key": "op://Vault/Anthropic/api-key",
+# /           "models": {
+# /             "claude-opus-5-5": {
+# /               "name": "Claude Opus 5.5",
+# /               "variants": {
+# /                 "xhigh": {
+# /                   "reasoning_effort": "xhigh",
+# /                   "default": true
+# /                 }
+# /               }
+# /             }
+# /           }
+# /         }
+# /       },
+# /       "mcps": {
+# /         "github": {
+# /           "url": "https://api.githubcopilot.com/mcp/",
+# /           "header": "Authorization",
+# /           "prefix": "Bearer ",
+# /           "token": "op://Vault/GitHub/token",
+# /           "tools": ["get_file_contents"]
+# /         }
+# /       },
 # /       "profiles": {
 # /         "username": {
 # /           "default": true,
-# /           "env_map": {
-# /             "OPENCODE_API_KEY": "OPENCODE_API_KEY_USERNAME"
-# /           },
-# /           "env_values": {
-# /             "GITHUB_TOKEN": "op://Vault/GitHub/token"
-# /           },
-# /           "auto_title": {
-# /             "model": "anthropic/claude-haiku-4-5",
-# /             "max_length": 60
-# /           },
-# /           "model": "anthropic/claude-opus-4-6",
-# /           "mcp_servers": {
-# /             "server-name": {"type": "local", "command": ["..."]}
-# /           },
-# /           "permissions": [
-# /             "github_search_repositories:*:allow"
-# /           ],
-# /           "fast_permissions": [
-# /             "GitHub search:github_search_repositories:*"
-# /           ]
-# /         },
-# /         "orgname": {
-# /           "env_map": {"ANTHROPIC_API_KEY": ""}
+# /           "providers": ["anthropic"],
+# /           "model": "anthropic/claude-opus-5-5",
+# /           "mcps": ["github"],
+# /           "group": "username"
 # /         }
 # /       }
 # /     }
 # /   }
 # /   ```
 # /
-# /   A profile is a key of the `profiles` object. Exactly one profile
+# /   A profile is a key of `opencode.profiles`. Exactly one profile
 # /   must have `"default": true`. The launcher refuses to start when the
 # /   file is missing, when no profile is marked, when more than one is
 # /   marked, or when a key is not a valid profile name. The default
@@ -187,71 +203,113 @@
 # /   than `default` is optional. An explicit `--profile` must name the
 # /   profile of the active project or the default profile, and only the
 # /   default profile is allowed when the current directory is not inside
-# /   a project. Add a key to `profiles` to define a new profile.
+# /   a project.
 # /
-# /   The `env_map` and `env_values` objects of a profile set variables
-# /   in the container. Each key names a variable in the container. In
-# /   `env_map`, the value names a variable of the host, and the
-# /   container gets the value of that variable. An empty value names
-# /   the host variable with the same name. In `env_values`, the value
-# /   is the text that the container gets. An `op://` reference
-# /   resolves through `jc get`, so the text can come from 1Password.
-# /   No value goes on the command line.
+# /   The `gateway` object sets the admin UI user and password, the
+# /   request-log retention, and the default budget window and action.
+# /   `ui_password` is a whole `op://` reference. The gateway publishes
+# /   the UI on `127.0.0.1:15000` and requires basic auth.
 # /
-# /   For a container variable, `AGENTS_ADDITIONAL_ENV_VARS` wins over
-# /   `env_values`, and both win over `env_map`. So a value from the
-# /   environment of the host wins over one from the configuration file.
-# /   The launcher skips an entry with a warning when an entry with
-# /   precedence sets the same container variable.
+# /   `opencode.providers.<name>` names a provider. `name` is the label
+# /   shown for the provider in the OpenCode and gateway UIs, and it must be
+# /   unique. `type` is a built-in type such as `openai` or `anthropic`, or
+# /   `custom`. A custom provider needs `base_url` and `protocol`. `api_key`
+# /   is a whole `op://` reference. The gateway reads the resolved value
+# /   from a watched file. `params` holds request defaults for the provider.
+# /   Every provider needs at least one model.
 # /
-# /   The launcher refuses to start for these entries:
-# /   - a name that is not a valid variable name
-# /   - a container variable that the launcher or the image sets
-# /   - a host variable that the host does not set, unless an entry
-# /     with precedence sets the same container variable
+# /   `opencode.providers.<name>.models.<model>` holds the model
+# /   settings. `name` is the label shown in the OpenCode and gateway UIs.
+# /   It must be unique within the provider, and it must not contain `/`,
+# /   `#`, or `*`. Two providers can use the same model `name`. The launcher
+# /   adds the provider `name` to the gateway backing model, and each
+# /   provider sends a header so the gateway can route the shared name.
+# /   `upstream_model` overrides the model ID that the gateway sends to the
+# /   provider. Every model needs at least one variant. `variants` maps a
+# /   variant, such as `xhigh`, to request parameters. Exactly one variant
+# /   must have `default: true`. OpenCode uses that variant when no other
+# /   variant is chosen. Every defined variant is available in the model
+# /   picker. A `#variant` on the profile model overrides the marked default
+# /   at startup. `rates` and `limits` override the built-in catalog.
+# /   `canonical_name` names the model in a public catalog as
+# /   `<provider>/<model>`, for example `anthropic/claude-opus-5-5`. The
+# /   launcher reads the model's thinking tags from models.dev. `tags`
+# /   adds explicit gateway capability tags, such as `adaptive_thinking`
+# /   or `legacy_thinking`. `params` holds request defaults for the model.
 # /
-# /   The launcher sets no API key on its own, so `env_map` or
-# /   `env_values` lists each key that the profile needs. For example,
-# /   `OPENCODE_API_KEY` funds the models of the `opencode` provider.
-# /   Without it, only the free models of that provider are enabled.
+# /   `opencode.mcps.<name>` names a remote MCP server. `url` is the
+# /   real URL. `header` is the exact header name, and `prefix` is the
+# /   exact value prefix, such as `Bearer ` or `Sentry-Bearer `. Use an
+# /   empty prefix for a bare value. `token` is a whole `op://`
+# /   reference. An entry with no `token` uses OAuth.
 # /
-# /   The `auto_title` object of a profile holds the settings of the
-# /   `auto-title` plugin, which names each session. `model` names the
-# /   model that writes the titles, in `provider/model` form. Pick a
-# /   model of a provider that the profile can use. Without `model`, the
-# /   plugin names no session. With `model`, each failed title posts a
-# /   notice in the chat. `max_length` caps the length of a title,
-# /   from 20 to 200 characters, and the default is 60. The launcher
-# /   passes the object to the container as JSON text in
-# /   `AGENT_AUTO_TITLE`.
+# /   `oauth` holds the client settings for a remote OAuth server.
+# /   `client_id` is a pre-registered client ID. Without it, the helper
+# /   registers a client when the server allows it. `client_secret` is a
+# /   whole `op://` reference for a confidential client. Omit it for a
+# /   public client. `scope` is a space-separated scope list. Without it,
+# /   the helper requests the scope that the server names in its
+# /   unauthenticated response. `redirect_uri` is the URI that the provider
+# /   redirects to. It must match the provider registration. Without it,
+# /   the helper uses `http://localhost:19876/callback`. A
+# /   `auth_server_metadata_url` overrides the discovery URL, and `resource`
+# /   overrides the resource indicator. Run `bin/oc-gateway mcp-login
+# /   <name>` to log in. The command prints the URL. Press `c` to copy it,
+# /   `o` to open it, or paste the URL that the browser was redirected to.
+# /   A separate refresher container renews the token while the gateway
+# /   runs, and `bin/oc-gateway mcp-refresh` renews it on demand.
 # /
-# /   Every run copies the origin `opencode.json` as it is, so all
-# /   profiles share one file. The `model`, `mcp_servers`,
-# /   and `permissions` of a profile reach the container as JSON text in
-# /   `OPENCODE_CONFIG_CONTENT`. The `fast_permissions` of a profile reach
-# /   it as JSON text in `AGENT_FAST_PERMISSIONS`. Only the names of these
-# /   variables go on the command line, because an MCP server entry can
-# /   hold a token. OpenCode loads `OPENCODE_CONFIG_CONTENT` after the
-# /   origin file. It resolves a relative `{file:...}` reference in that
-# /   text from the project directory, not from the configuration
-# /   directory.
+# /   `tools` is the reviewed allowlist. An MCP entry with no
+# /   listed tool denies every tool call. The gateway lists only the
+# /   tools that the profile may call. `fast_tools` names tools that
+# /   OpenCode asks about, as `name:tool` text. The launcher adds an
+# /   OpenCode allow rule for each tool in `tools`, and a fast permission
+# /   for each tool in `fast_tools`.
 # /
-# /   The `model` of a profile wins over the `model` of the origin file,
-# /   in `run` and in the interactive interface. Give the full reference
-# /   in `provider/model#variant` form, such as
-# /   `anthropic/claude-opus-4-6#xhigh`.
+# /   A profile sets `providers` as a list of provider names, `model` in
+# /   `provider/model` or `provider/model#variant` form, `mcps` as a list
+# /   of MCP names, `group` for the analytics group, and `budget_usd` for
+# /   the monthly USD budget. The `model` part is the key under
+# /   `opencode.providers.<provider>.models`, not the model `name`.
+# /   The model picker shows every model and variant of every provider in
+# /   `providers`, grouped under that provider's `name`. Each model starts
+# /   on its marked default variant. A `#variant` on `model` overrides the
+# /   marked default at startup.
+# /   Without `providers`, the profile uses only the provider of `model`.
+# /   `budget_window` and `on_budget` override the gateway defaults. An
+# /   unknown variant is an error. A profile does not override model
+# /   parameters or tool lists. Define another variant or another MCP entry
+# /   instead. The launcher infers the MCP tool permissions, so a profile
+# /   does not repeat them.
 # /
-# /   The `mcp_servers` object of a profile holds the MCP servers of the
-# /   profile, in the shape of the OpenCode `mcp.servers` object. The
-# /   `permissions` list of a profile holds extra rules as
+# /   The launcher starts or reuses one gateway for every profile. It
+# /   writes the generated config and the secrets under
+# /   `~/.local/share/oc/gateway` with mode 600. It generates one key
+# /   per profile under `~/.local/share/oc/gateway/keys`, and writes
+# /   only its SHA-256 hash to the gateway config. It also starts or
+# /   reuses one OAuth refresher container when any MCP uses OAuth. Manage
+# /   both with `bin/oc-gateway`. See its help for `status`, `logs`,
+# /   `logs --oauth`, `reload`, `prune`, and `backup`.
+# /
+# /   The provider blocks and the MCP block reach the container as JSON
+# /   text in `OPENCODE_CONFIG_CONTENT`. They name
+# /   `{env:AGENT_GATEWAY_TOKEN}` instead of the key. The launcher sets
+# /   `AGENT_GATEWAY_TOKEN` in the environment of the container. The
+# /   agent sees `agentgateway:3000` for the models and for the MCP
+# /   endpoint. The origin enables only the providers whose IDs start with
+# /   `agentgateway`, so the model picker shows only the models of the
+# /   profile.
+# /
+# /   `env_map` and `env_values` still set variables in the container.
+# /   The old `mcp_servers` object is not read. Use `opencode.mcps` and
+# /   `opencode.profiles.<name>.mcps` instead.
+# /
+# /   `auto_title`, `permissions`, and `fast_permissions` keep their
+# /   meaning. The `permissions` list holds extra rules as
 # /   `action:resource:effect` strings, after the rules of the origin
-# /   file. The last matching rule wins, so a profile rule overrides an
-# /   origin rule for the same action and resource. The `fast_permissions`
-# /   list of a profile holds the toggle entries of the `/fp` command as
-# /   `name:action:resource` strings. Each entry names an `action` and a
-# /   `resource`. Every session starts each entry at `ask`. Enabling an
-# /   entry allows it for the session, and disabling it returns the entry
-# /   to `ask`.
+# /   file. The last matching rule wins. The `fast_permissions` list
+# /   holds the toggle entries of the `/fp` command as
+# /   `name:action:resource` strings.
 # /
 # /   The origin `AGENTS.md` loads as the global instructions file.
 # /   Project configurations stay disabled
@@ -280,6 +338,13 @@
 # / Security:
 # /   The container runs read-only, with an explicit list of mounts. This
 # /   limits mistakes. It is not a security boundary.
+# /
+# /   The launcher adds no network restriction. The gateway is not a
+# /   network boundary. The agent holds no provider key and no MCP token. It
+# /   holds only the generated key of its profile, in
+# /   `AGENT_GATEWAY_TOKEN`. The gateway holds the real values, applies the
+# /   per-tool policy, enforces the budget, and writes the request log. The
+# /   agent can still leak project source through the internet.
 # /
 # /   The dotfiles repository holds the scripts that the agent calls and
 # /   the `.config/opencode` directory, the origin. Every run copies the
@@ -331,9 +396,10 @@
 # /   refuses a source that is not a directory that you own. It refuses
 # /   a target that overlaps a fixed mount or a system path. It refuses
 # /   a source that exposes the launcher data directory
-# /   `~/.local/share/oc`, which holds the image build locks. It refuses
-# /   a read-write source that overlaps `~/devel` outside the active
-# /   project.
+# /   `~/.local/share/oc`, which holds the image build locks and the
+# /   gateway state with its provider keys, MCP tokens, and profile keys.
+# /   It refuses a read-write source that overlaps `~/devel` outside the
+# /   active project.
 # /
 # /   The image build runs the `jpenv-container.sh` file of the project.
 # /   A cloned repository can commit one, and the agent can write one
@@ -481,6 +547,7 @@ RESERVED_ENV_VARS = frozenset(
         "AGENT_BROWSER_EXECUTABLE_PATH",
         "AGENT_CONTAINER_NAME",
         "AGENT_FAST_PERMISSIONS",
+        "AGENT_GATEWAY_TOKEN",
         "AGENT_PROFILE",
         "AGENT_PROJECT_ROOT",
         "AI_HOST_TASKS_DIR",
@@ -569,6 +636,13 @@ CONTAINER_PIDS_LIMIT = "4096"
 # swap. Chromium, which `agent-browser` drives, and a large build are the
 # usual consumers.
 CONTAINER_MEMORY_LIMIT = "8g"
+# The name of the gateway script. The launcher calls it before the container
+# starts, and it prints the client configuration as JSON.
+GATEWAY_SCRIPT_NAME = "oc-gateway"
+# The name of the MCP server that the gateway exposes to the agent.
+GATEWAY_MCP_SERVER_NAME = "agentgateway"
+# Environment variable that holds the generated key of the active profile.
+GATEWAY_TOKEN_ENV = "AGENT_GATEWAY_TOKEN"
 
 
 # -----------------------------------------------------------------------------
@@ -639,6 +713,7 @@ def main():
     profile_config = find_profile_config(user_profiles, profile)
     if profile_config is None:
         profile_config = {}
+    gateway_plan, gateway_token = ensure_gateway(paths, profile)
     env_values = resolve_profile_text_map(
         profile_config, profile, "env_values"
     )
@@ -653,9 +728,17 @@ def main():
     # fails without the wait for a build.
     env_args, docker_env_values = container_env_args(env_values, env_map)
     auto_title = resolve_profile_auto_title(profile_config, profile)
-    model = resolve_profile_text_setting(profile_config, profile, "model")
-    config_content = build_config_content(profile_config, profile, model)
-    fast_permissions = build_fast_permissions(profile_config, profile)
+    auto_title = use_gateway_model(auto_title, gateway_plan, profile)
+    config_content = build_config_content(
+        profile_config, profile, gateway_plan
+    )
+    fast_permissions = build_fast_permissions(
+        profile_config, profile, gateway_plan
+    )
+    log(
+        f"Gateway: {gateway_plan['ip']}:3000 "
+        f"(profile key in {GATEWAY_TOKEN_ENV})"
+    )
 
     # The pane state directory and the task folder stay shared with the
     # host. The per-run `/tmp` directory holds the caches, the shared
@@ -728,6 +811,8 @@ def main():
         harness_print_mode=options.harness_print_mode,
         hidden_dirs=hidden_dirs,
         extra_volumes=extra_volumes,
+        gateway_ip=gateway_plan["ip"],
+        gateway_token=gateway_token,
     )
 
     run_command, env = build_run_command(harness_args, run_config)
@@ -1116,9 +1201,9 @@ def parse_options(argv, detection):
         if has_inline_value and option_name in REPEATABLE_VALUE_OPTIONS:
             if not inline_value:
                 die(f"{option_name} requires a non-empty argument")
-            getattr(
-                options, REPEATABLE_VALUE_OPTIONS[option_name]
-            ).append(inline_value)
+            getattr(options, REPEATABLE_VALUE_OPTIONS[option_name]).append(
+                inline_value
+            )
             index += 1
         elif argument in REPEATABLE_VALUE_OPTIONS:
             index += 1
@@ -1129,9 +1214,9 @@ def parse_options(argv, detection):
                     f"{argument} requires a value, and a value cannot start "
                     f"with `-`. Got '{argv[index]}'"
                 )
-            getattr(
-                options, REPEATABLE_VALUE_OPTIONS[argument]
-            ).append(argv[index])
+            getattr(options, REPEATABLE_VALUE_OPTIONS[argument]).append(
+                argv[index]
+            )
             index += 1
         elif has_inline_value and option_name in VALUE_OPTIONS:
             if not inline_value:
@@ -1449,6 +1534,66 @@ def find_profile_config(user_profiles, profile):
     return profile_config
 
 
+def ensure_gateway(paths, profile):
+    # Starts or reuses the agentgateway container and returns its client
+    # configuration and the generated key of `profile`. The gateway keeps the
+    # provider keys and the MCP tokens. The key is the only gateway secret
+    # that the container gets, and it travels in `AGENT_GATEWAY_TOKEN`.
+    script = os.path.join(paths.dotfiles_dir, "bin", GATEWAY_SCRIPT_NAME)
+    if not os.path.isfile(script):
+        die(f"{script} does not exist")
+    try:
+        process = subprocess.Popen(
+            [script, "start", "--profile", profile],
+            stdout=subprocess.PIPE,
+            stderr=None,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as error:
+        die(f"cannot run {GATEWAY_SCRIPT_NAME}: {error}")
+    try:
+        stdout, _ = process.communicate()
+    except KeyboardInterrupt:
+        process.terminate()
+        raise
+    if process.returncode != 0:
+        die("cannot start the gateway")
+    try:
+        plan = json.loads(stdout)
+    except ValueError as error:
+        die(f"the gateway returned invalid JSON: {error}")
+    if not isinstance(plan, dict):
+        die("the gateway returned no client configuration")
+    address = plan.get("ip")
+    if not isinstance(address, str) or not address:
+        die("the gateway returned no bridge address")
+    key_file = plan.get("key_file")
+    if not isinstance(key_file, str) or not key_file:
+        die("the gateway returned no key path")
+    token = read_gateway_key(paths.home, profile)
+    return plan, token
+
+
+def read_gateway_key(home, profile):
+    path = f"{home}/.local/share/oc/gateway/keys/{profile}"
+    try:
+        descriptor, _ = open_owned_regular_file(path, os.O_RDONLY)
+    except FileNotFoundError:
+        die(
+            f"{path} does not exist. Start the gateway with "
+            f"`bin/{GATEWAY_SCRIPT_NAME} start --profile {profile}`"
+        )
+    try:
+        with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+            key = handle.read().strip()
+    except OSError as error:
+        die(f"cannot read {path}: {error}")
+    if not key:
+        die(f"{path} is empty")
+    return key
+
+
 def check_profile_is_valid(
     profile, launch, user_profiles, default_profile, profile_detected
 ):
@@ -1518,65 +1663,114 @@ def resolve_profile_auto_title(profile_config, profile):
     return json.dumps(auto_title)
 
 
-def resolve_profile_text_setting(profile_config, profile, key):
-    # Returns the text value of `key` in the profile, or `None` when there is
-    # none. An empty string counts as none, like an empty key.
-    value = profile_config.get(key)
-    if value is None:
+def use_gateway_model(auto_title, gateway_plan, profile):
+    # The auto-title plugin writes a title with the model that it names. The
+    # agent has no provider key, so that model must go through the gateway.
+    # Keep the other settings and point the model at the public gateway name.
+    if auto_title is None:
         return None
-    if not isinstance(value, str):
+    try:
+        settings = json.loads(auto_title)
+    except ValueError:
         log(
-            f"Warning: the `{key}` of profile '{profile}' "
-            f"is not text, `{key}` not set"
+            f"Warning: the `auto_title` of profile '{profile}' is not "
+            "JSON, `auto_title` not set"
         )
         return None
-    if not value:
+    if not isinstance(settings, dict):
+        log(
+            f"Warning: the `auto_title` of profile '{profile}' is not "
+            "an object, `auto_title` not set"
+        )
         return None
-    return value
+    if settings.get("model") is not None:
+        log(
+            f"Auto-title model of profile '{profile}': {gateway_plan['model']}"
+        )
+        settings["model"] = gateway_plan["model"]
+    return json.dumps(settings)
 
 
-def build_config_content(profile_config, profile, model):
+def build_config_content(profile_config, profile, gateway_plan):
     # Returns the OpenCode configuration of the profile as JSON text for
-    # `OPENCODE_CONFIG_CONTENT`, or `None` when the profile sets none of
-    # `model`, `mcp_servers`, and `permissions`. `model` is the text value of
-    # the `model` of the profile, or `None`.
-    content = {}
-    if model is not None:
-        content["model"] = model
-    mcp_servers = resolve_mcp_servers(profile_config, profile)
-    if mcp_servers is not None:
-        content["mcp"] = {"servers": mcp_servers}
-    permissions = resolve_profile_permissions(profile_config, profile)
+    # `OPENCODE_CONFIG_CONTENT`. The gateway plan holds the provider blocks
+    # and the MCP block, which name the gateway key through the environment.
+    content = {"model": gateway_plan["model"]}
+    providers = gateway_plan.get("providers")
+    if isinstance(providers, dict):
+        content["providers"] = providers
+    mcp = gateway_plan.get("mcp")
+    if isinstance(mcp, dict):
+        content["mcp"] = {"servers": {GATEWAY_MCP_SERVER_NAME: mcp}}
+    if profile_config.get("mcp_servers") is not None:
+        log(
+            f"Warning: the `mcp_servers` of profile '{profile}' is "
+            "ignored. Use `opencode.mcps` and "
+            f"`opencode.profiles.{profile}.mcps`"
+        )
+    permissions = merge_permission_rules(
+        gateway_plan.get("permissions"),
+        resolve_profile_permissions(profile_config, profile),
+    )
     if permissions:
         content["permissions"] = permissions
-    if not content:
-        return None
     return json.dumps(content)
 
 
-def build_fast_permissions(profile_config, profile):
+def build_fast_permissions(profile_config, profile, gateway_plan):
     # Returns the fast permission entries of the profile as JSON text for
     # `AGENT_FAST_PERMISSIONS`, or `None` when the profile adds none.
-    entries = resolve_profile_fast_permissions(profile_config, profile)
+    entries = merge_fast_permission_entries(
+        gateway_plan.get("fast_permissions"),
+        resolve_profile_fast_permissions(profile_config, profile),
+    )
     if not entries:
         return None
     return json.dumps(entries)
 
 
-def resolve_mcp_servers(profile_config, profile):
-    # Returns the `mcp_servers` of the profile in the OpenCode `mcp.servers`
-    # shape, or `None` when the profile sets none.
-    mcp_servers = profile_config.get("mcp_servers")
-    if mcp_servers is None:
-        return None
-    if not isinstance(mcp_servers, dict):
-        log(
-            f"Warning: the `mcp_servers` of profile "
-            f"'{profile}' is not an object, "
-            "MCP servers not set"
-        )
-        return None
-    return mcp_servers
+def merge_permission_rules(inferred, explicit):
+    # Returns the inferred gateway rules first, then the profile rules. The
+    # profile rules come last, so an explicit rule wins over an inferred one.
+    result = []
+    seen = set()
+    for rules in (inferred, explicit):
+        if not isinstance(rules, list):
+            continue
+        for rule in rules:
+            if not isinstance(rule, dict):
+                continue
+            key = (
+                rule.get("action"),
+                rule.get("resource"),
+                rule.get("effect"),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(rule)
+    return result
+
+
+def merge_fast_permission_entries(inferred, explicit):
+    # Returns the inferred fast entries and the profile fast entries without
+    # a repeated action and resource. A profile entry replaces an inferred
+    # entry with the same action and resource.
+    result = []
+    index = {}
+    for entries in (inferred, explicit):
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            key = (entry.get("action"), entry.get("resource"))
+            if key in index:
+                result[index[key]] = entry
+                continue
+            index[key] = len(result)
+            result.append(entry)
+    return result
 
 
 def resolve_profile_permissions(profile_config, profile):
@@ -2006,8 +2200,7 @@ def read_container_script(project_root, paths, hidden_dirs):
         descriptor, _ = open_owned_regular_file(resolved_path, os.O_RDONLY)
     except FileNotFoundError:
         die(
-            f"{script_path} is a link to {resolved_path}, "
-            "which does not exist"
+            f"{script_path} is a link to {resolved_path}, which does not exist"
         )
     try:
         with os.fdopen(descriptor, "rb") as handle:
@@ -2334,9 +2527,7 @@ def image_exists(docker_image_name):
     return bool(output.strip())
 
 
-def build_image(
-    image_spec, dockerfile, today, install_version, *, use_cache
-):
+def build_image(image_spec, dockerfile, today, install_version, *, use_cache):
     log("Building Docker image...")
     # Without a version from the changelog, the installer takes the release
     # that is current at build time. The label then names the channel, and the
@@ -2547,6 +2738,10 @@ class RunConfig:
     hidden_dirs: list
     # Checked `--add-volume` mounts, in the order given.
     extra_volumes: list = field(default_factory=list)
+    # The default Docker bridge address of the gateway container.
+    gateway_ip: str = ""
+    # The generated key of the active profile.
+    gateway_token: str = ""
 
 
 def generate_container_name():
@@ -2578,6 +2773,7 @@ def build_run_command(harness_args, run_config):
         *git_config_args(home),
         *extra_volume_args(run_config),
         *terminal_args(run_config.harness_print_mode),
+        *gateway_env_args(run_config),
         *run_config.env_args,
     ]
 
@@ -2588,9 +2784,13 @@ def build_run_command(harness_args, run_config):
         *harness_args,
     ]
 
-    return run_command, build_container_env(
-        {**run_config.docker_env_values, **settings_values}
-    )
+    environment = {
+        **run_config.docker_env_values,
+        **settings_values,
+    }
+    if run_config.gateway_token:
+        environment[GATEWAY_TOKEN_ENV] = run_config.gateway_token
+    return run_command, build_container_env(environment)
 
 
 def container_args(run_config):
@@ -2627,10 +2827,11 @@ def container_args(run_config):
         # Hostname matches the container name.
         "--hostname",
         run_config.container_name,
-        # So that the agent can reach services running on the host via
-        # `host.docker.internal`.
+        # The gateway runs on the default Docker bridge. The name resolves to
+        # its bridge address, so the agent reaches the model and the MCP
+        # endpoint without a published port.
         "--add-host",
-        "host.docker.internal:host-gateway",
+        f"agentgateway:{run_config.gateway_ip}",
     ]
 
 
@@ -2682,10 +2883,7 @@ def scratch_space_args(profile_paths):
         # the launcher creates there. See the `Host tasks` section of the
         # help.
         "--volume",
-        (
-            f"{profile_paths.host_tasks_dir}:"
-            f"{profile_paths.host_tasks_dir}"
-        ),
+        (f"{profile_paths.host_tasks_dir}:{profile_paths.host_tasks_dir}"),
         "--env",
         f"AI_HOST_TASKS_DIR={profile_paths.host_tasks_dir}",
         # Chromium, which `agent-browser` drives, keeps the memory of its
@@ -2785,6 +2983,14 @@ def agent_env_args(run_config):
     ]
 
 
+def gateway_env_args(run_config):
+    # Pass the profile key by name only. The value comes from the environment
+    # of the `docker` command, so it stays off the command line.
+    if not run_config.gateway_token:
+        return []
+    return ["--env", GATEWAY_TOKEN_ENV]
+
+
 def auto_title_args(auto_title):
     # Returns the `docker run` arguments that pass `auto_title`, the JSON text
     # of the `auto_title` object of the profile, in `AGENT_AUTO_TITLE`. A
@@ -2798,9 +3004,9 @@ def profile_settings_args(run_config):
     # Returns the `docker run` arguments that set `OPENCODE_CONFIG_CONTENT`
     # and `AGENT_FAST_PERMISSIONS`, and the values that the environment of the
     # `docker` command must hold for them. Only the names go on the command
-    # line, because an MCP server entry can hold a token. Docker reads each
-    # value from its own environment under that name. A setting that the
-    # profile does not have passes no variable.
+    # line, because the config content can hold a secret reference. Docker
+    # reads each value from its own environment under that name. A setting
+    # that the profile does not have passes no variable.
     values = {}
     if run_config.config_content is not None:
         values["OPENCODE_CONFIG_CONTENT"] = run_config.config_content
@@ -3191,15 +3397,16 @@ def container_env_args(env_values, env_map):
     additional_env_vars = os.environ.get("AGENTS_ADDITIONAL_ENV_VARS", "")
     for additional_env_var in additional_env_vars.split(":"):
         additional_env_var = additional_env_var.strip()
-        if additional_env_var:
-            entries.append(
-                (
-                    additional_env_var,
-                    additional_env_var,
-                    None,
-                    "`AGENTS_ADDITIONAL_ENV_VARS`",
-                )
+        if not additional_env_var:
+            continue
+        entries.append(
+            (
+                additional_env_var,
+                additional_env_var,
+                None,
+                "`AGENTS_ADDITIONAL_ENV_VARS`",
             )
+        )
     entries += [
         (container_name, None, value, "the `env_values` of the profile")
         for container_name, value in env_values
@@ -3421,9 +3628,7 @@ def parse_print_output(output):
         if not isinstance(event, dict) or not isinstance(
             event.get("type"), str
         ):
-            raise ValueError(
-                f"harness output line is not an event: {line!r}"
-            )
+            raise ValueError(f"harness output line is not an event: {line!r}")
         saw_event = True
         timestamp = event.get("timestamp")
         if is_number(timestamp):

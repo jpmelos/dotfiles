@@ -1,0 +1,3766 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+
+# vim: ft=python
+
+# / Run and manage the agentgateway container for OpenCode.
+# /
+# / Usage: oc-gateway <init|start|stop|status|logs|reload|ui|prune|backup>
+# /        oc-gateway start [--profile <name>]
+# /        oc-gateway mcp-login <name>
+# /        oc-gateway mcp-refresh [<name>]
+# /        oc-gateway logs [--oauth]
+# /        oc-gateway prune --days <number>
+# / Options:
+# /   --profile <name>  Profile to describe on `start`. The gateway still
+# /                     hosts every profile in `~/config.json`. The output
+# /                     is the client configuration of this profile.
+# /   --oauth           Print the log of the OAuth refresher on `logs`.
+# /   --days <number>   Keep request logs younger than this many days on
+# /                     `prune`. Use 0 to delete every request log.
+# /   --help, -h        Show this help
+# /
+# / The gateway reads `opencode` from `~/config.json` through `bin/jc`. The
+# / file holds the provider keys, the MCP tokens, and the OAuth client
+# / settings. The gateway keeps the real values in watched files. The agent
+# / gets one generated key for one profile.
+# /
+# / State:
+# /   `~/.local/share/oc/gateway` holds the generated config, the secrets,
+# /   the profile keys, the htpasswd file, the SQLite database, the OAuth
+# /   state, and the backups. The directory has mode 700. Every file has
+# /   mode 600.
+# /
+# / OAuth MCPs:
+# /   An MCP entry with no static `token` uses OAuth. `mcp-login` prints
+# /   an authorization URL. Press `c` to copy it, `o` to open it, or `p`
+# /   to paste the full URL that the browser was redirected to. The command
+# /   stores the refresh token and writes the access token to the gateway
+# /   secret file. `mcp-refresh` renews the access tokens. `start` refreshes
+# /   before it starts the gateway. Then it starts, or reuses, a second
+# /   container that renews the tokens every minute for as long as it runs.
+# /   `start` reuses a running container when it uses the current image and
+# /   the current script, and recreates it otherwise. `stop` stops both
+# /   containers, and `reload` recreates both. The refresh token stays valid
+# /   between runs.
+# /
+# / Image:
+# /   The launcher builds `oc-agentgateway:<version>` locally from the
+# /   bundled Dockerfile. It reads the latest stable agentgateway release at
+# /   most once a day, and rebuilds the image when the release or the
+# /   Dockerfile changes. The launcher does not pull an official image. It
+# /   also builds `oc-gateway-oauth:local` from a second Dockerfile for the
+# /   OAuth refresher container.
+# /
+# / Commands:
+# /   init     Create the state directories and the empty htpasswd file.
+# /   start    Generate the config and secrets, then start the OAuth
+# /            refresher and the gateway. With `--profile`, print the client
+# /            configuration.
+# /   stop     Stop the refresher and the gateway. The state stays.
+# /   status   Print the state, bridge address, health, refresher state,
+# /            config hash, database size, and image tag.
+# /   logs     Print the gateway log. With `--oauth`, print the refresher
+# /            log.
+# /   reload   Recreate the refresher and the gateway after a config or
+# /            secret change.
+# /   ui       Print the local admin UI address.
+# /   mcp-login <name>
+# /            Run the OAuth login for one MCP server. Print the
+# /            authorization URL, then store the token from the redirect
+# /            URL that you paste. Press `c` to copy the URL, `o` to open
+# /            it, or `p` to paste the redirect URL.
+# /   mcp-refresh [<name>]
+# /            Renew the OAuth access tokens that are near expiry. Without
+# /            a name, renew every OAuth MCP.
+# /   prune    Delete old request logs, then compact the database. With
+# /            `--days 0`, delete every request log.
+# /   backup   Copy the SQLite database and the gateway files.
+# /
+# / The gateway publishes only `127.0.0.1:15000` for the admin UI. The LLM
+# / and MCP ports stay on the default Docker bridge. Basic auth protects the
+# / UI.
+
+import base64
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import pwd
+import re
+import secrets
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import tty
+import urllib.error
+import urllib.parse
+import urllib.request
+from urllib.parse import urlsplit
+
+AGENTGATEWAY_IMAGE_NAME = "oc-agentgateway"
+AGENTGATEWAY_LATEST_TAG = "latest"
+AGENTGATEWAY_RELEASE_URL = (
+    "https://api.github.com/repos/agentgateway/agentgateway/releases/latest"
+)
+AGENTGATEWAY_VERSION_CACHE_NAME = "agentgateway-latest-version.json"
+AGENTGATEWAY_RELEASE_TIMEOUT_SECONDS = 10
+MODELS_DEV_PROVIDER_URL = (
+    "https://models.dev/experimental/v2.0/providers/{}.json"
+)
+MODELS_DEV_CACHE_DIR_NAME = "models-dev"
+MODELS_DEV_TIMEOUT_SECONDS = 10
+GATEWAY_DOCKERFILE_NAME = "Dockerfile_agentgateway"
+GATEWAY_IMAGE_VERSION_LABEL = "agentgateway_version"
+GATEWAY_IMAGE_DOCKERFILE_LABEL = "dockerfile_sha256"
+GATEWAY_CONTAINER_PREFIX = "oc-gateway-"
+GATEWAY_PORT = 3000
+GATEWAY_UI_PORT = 15000
+GATEWAY_UI_URL = f"http://127.0.0.1:{GATEWAY_UI_PORT}"
+CONFIG_HASH_LABEL = "oc_gateway_config_sha256"
+CONFIG_FILE_NAME = "config.yaml"
+DATABASE_FILE_NAME = "agentgateway.db"
+PUBLIC_PROVIDER = "agentgateway"
+OPENCODE_MCP_SERVER = "agentgateway"
+OPENCODE_PROVIDER_HEADER = "X-OpenCode-Provider"
+OPENCODE_PACKAGE = "@ai-sdk/openai-compatible"
+UI_REALM = "agentgateway"
+DEFAULT_BUDGET_WINDOW = "30d"
+DEFAULT_BUDGET_ACTION = "Block"
+DEFAULT_RETENTION_DAYS = 30
+CONTAINER_PIDS_LIMIT = "1024"
+CONTAINER_MEMORY_LIMIT = "512m"
+PROFILE_NAME_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
+MCP_NAME_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
+OAUTH_WATCH_INTERVAL_SECONDS = 60
+OAUTH_REFRESH_MARGIN_SECONDS = 300
+OAUTH_DEFAULT_REDIRECT_URI = "http://localhost:19876/callback"
+OAUTH_HTTP_TIMEOUT_SECONDS = 30
+OAUTH_CHALLENGE_TIMEOUT_SECONDS = 5
+MCP_PROTOCOL_VERSION = "2025-11-25"
+OAUTH_WATCH_LOCK_NAME = "mcp-watch.lock"
+OAUTH_LOCK_NAME = "oauth.lock"
+OAUTH_MANIFEST_NAME = "active.json"
+OAUTH_USER_AGENT = "oc-gateway"
+OAUTH_REFRESHER_IMAGE_NAME = "oc-gateway-oauth"
+OAUTH_REFRESHER_DOCKERFILE_NAME = "Dockerfile_gateway_oauth"
+OAUTH_REFRESHER_IMAGE_LABEL = "oauth_dockerfile_sha256"
+OAUTH_REFRESHER_SCRIPT_LABEL = "oauth_script_sha256"
+OAUTH_REFRESHER_PIDS_LIMIT = "64"
+OAUTH_REFRESHER_MEMORY_LIMIT = "128m"
+OAUTH_REFRESHER_START_TIMEOUT_SECONDS = 5
+BUILTIN_PROVIDERS = frozenset({"openai", "anthropic"})
+BUILTIN_BASE_URLS = {
+    "openai": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com/v1",
+}
+BUILTIN_FORMATS = {
+    "openai": ("completions", "responses"),
+    "anthropic": ("messages",),
+}
+PROTOCOL_FORMATS = {
+    "openai": "completions",
+    "openai-compatible": "completions",
+    "completions": "completions",
+    "responses": "responses",
+    "anthropic": "messages",
+    "anthropic-compatible": "messages",
+    "messages": "messages",
+}
+PROVIDER_PROTOCOLS = {
+    "openai": "openai",
+    "anthropic": "anthropic",
+}
+ANTHROPIC_VERSION_HEADER = "anthropic-version"
+ANTHROPIC_VERSION = "2023-06-01"
+OPENCODE_PACKAGES = {
+    "completions": "@ai-sdk/openai-compatible",
+    "responses": "@ai-sdk/openai",
+    "messages": "@ai-sdk/anthropic",
+}
+
+
+def main():
+    arguments = sys.argv[1:]
+    if not arguments or arguments[0] in ("--help", "-h"):
+        show_help()
+        return 0
+
+    command = arguments[0]
+    rest = arguments[1:]
+    commands = {
+        "init": command_init,
+        "start": command_start,
+        "stop": command_stop,
+        "status": command_status,
+        "logs": command_logs,
+        "reload": command_reload,
+        "ui": command_ui,
+        "mcp-login": command_mcp_login,
+        "mcp-refresh": command_mcp_refresh,
+        "mcp-watch": command_mcp_watch,
+        "prune": command_prune,
+        "backup": command_backup,
+    }
+    handler = commands.get(command)
+    if handler is None:
+        die(f"Unknown command '{command}'")
+    return handler(rest)
+
+
+def show_help():
+    with open(__file__, encoding="utf-8") as handle:
+        lines = handle.read().splitlines()
+    for line in lines:
+        if line == "# /":
+            print()
+            continue
+        if line.startswith("# / "):
+            print(line[4:])
+
+
+# -----------------------------------------------------------------------------
+# Paths and configuration.
+# -----------------------------------------------------------------------------
+
+
+class Paths:
+    def __init__(self):
+        self.home = resolve_home()
+        self.username = os.environ.get("OC_GATEWAY_USERNAME") or (
+            resolve_username()
+        )
+        self.dotfiles_dir = os.path.dirname(os.path.realpath(__file__))
+        self.dotfiles_dir = os.path.dirname(self.dotfiles_dir)
+        self.jc = os.path.join(self.dotfiles_dir, "bin", "jc")
+        self.clipboard = os.path.join(self.dotfiles_dir, "bin", "c")
+        self.config_path = os.path.join(self.home, "config.json")
+        self.state_dir = os.path.join(
+            self.home, ".local", "share", "oc", "gateway"
+        )
+        self.secrets_dir = os.path.join(self.state_dir, "secrets")
+        self.provider_secrets_dir = os.path.join(self.secrets_dir, "providers")
+        self.mcp_secrets_dir = env_path(
+            "OC_GATEWAY_MCP_SECRETS_DIR",
+            os.path.join(self.secrets_dir, "mcps"),
+        )
+        self.keys_dir = os.path.join(self.state_dir, "keys")
+        self.backups_dir = os.path.join(self.state_dir, "backups")
+        self.oauth_dir = env_path(
+            "OC_GATEWAY_OAUTH_DIR",
+            os.path.join(self.state_dir, "oauth"),
+        )
+        self.oauth_lock_file = os.path.join(self.oauth_dir, OAUTH_LOCK_NAME)
+        self.oauth_watch_lock_file = os.path.join(
+            self.oauth_dir, OAUTH_WATCH_LOCK_NAME
+        )
+        self.oauth_manifest_file = os.path.join(
+            self.oauth_dir, OAUTH_MANIFEST_NAME
+        )
+        self.config_file = os.path.join(self.state_dir, CONFIG_FILE_NAME)
+        self.htpasswd_file = os.path.join(self.state_dir, "htpasswd")
+        self.database_file = os.path.join(self.state_dir, DATABASE_FILE_NAME)
+        self.lock_file = os.path.join(self.state_dir, "gateway.lock")
+
+    @property
+    def container_name(self):
+        return f"{GATEWAY_CONTAINER_PREFIX}{self.username}"
+
+    @property
+    def refresher_container_name(self):
+        return f"{GATEWAY_CONTAINER_PREFIX}oauth-{self.username}"
+
+
+def env_path(name, default):
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    if not os.path.isabs(value):
+        die(f"{name} is {value}, expected an absolute path")
+    return os.path.normpath(value)
+
+
+def resolve_home():
+    home = os.environ.get("HOME")
+    if not home:
+        die("HOME is not set")
+    if not os.path.isabs(home):
+        die(f"HOME is {home}, expected an absolute path")
+    return os.path.normpath(home)
+
+
+def resolve_username():
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        die(f"user ID {os.getuid()} has no entry in the password database")
+
+
+def load_opencode(paths):
+    try:
+        result = subprocess.run(
+            [paths.jc, "get", "opencode"],
+            capture_output=True,
+            check=False,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as error:
+        die(f"cannot run jc: {error}")
+    if result.returncode == 2:
+        die(
+            f"{paths.config_path} does not exist. Add an `opencode` object "
+            "with `gateway`, `providers`, `models`, `mcps`, and `profiles`"
+        )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or "no error message from jc"
+        die(f"cannot read {paths.config_path}: {detail}")
+    try:
+        opencode = json.loads(result.stdout)
+    except ValueError as error:
+        die(f"jc returned invalid JSON: {error}")
+    if not isinstance(opencode, dict):
+        die("`opencode` in the configuration file is not a JSON object")
+    return opencode
+
+
+def require_object(value, name):
+    if not isinstance(value, dict):
+        die(f"`{name}` must be a JSON object")
+    return value
+
+
+def require_text(value, name):
+    if not isinstance(value, str) or not value:
+        die(f"`{name}` must be a non-empty string")
+    return value
+
+
+def optional_object(value, name):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        die(f"`{name}` must be a JSON object")
+    return value
+
+
+def optional_text(value, name):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        die(f"`{name}` must be a non-empty string")
+    return value
+
+
+def profile_names(opencode):
+    profiles = require_object(opencode.get("profiles"), "opencode.profiles")
+    if not profiles:
+        die("`opencode.profiles` defines no profile")
+    for name in profiles:
+        if not PROFILE_NAME_PATTERN.fullmatch(name):
+            die(f"`opencode.profiles` holds an invalid profile name: {name}")
+    return profiles
+
+
+def default_profile_name(profiles):
+    defaults = [
+        name
+        for name, value in profiles.items()
+        if isinstance(value, dict) and value.get("default") is True
+    ]
+    if len(defaults) == 1:
+        return defaults[0]
+    return next(iter(profiles))
+
+
+class ModelRef:
+    def __init__(self, provider, model, variant):
+        self.provider = provider
+        self.model = model
+        self.variant = variant
+
+
+def model_path(model_ref):
+    return f"opencode.providers.{model_ref.provider}.models.{model_ref.model}"
+
+
+def parse_model_ref(text):
+    provider, _separator, rest = text.partition("/")
+    model, variant_separator, variant = rest.partition("#")
+    if not provider or not model:
+        die(f"model reference '{text}' is not in `provider/model` form")
+    if variant_separator and not variant:
+        die(f"model reference '{text}' has an empty variant")
+    if "#" in variant:
+        die(f"model reference '{text}' has more than one variant")
+    return ModelRef(provider, model, variant or None)
+
+
+def protocol_for_provider(name, provider):
+    provider_type = require_text(
+        provider.get("type"), f"opencode.providers.{name}.type"
+    ).lower()
+    if provider_type in BUILTIN_PROVIDERS:
+        return PROVIDER_PROTOCOLS[provider_type]
+    if provider_type in PROTOCOL_FORMATS:
+        return provider_type
+    protocol = optional_text(
+        provider.get("protocol"), f"opencode.providers.{name}.protocol"
+    )
+    if protocol is None:
+        die(
+            f"`opencode.providers.{name}` has custom type "
+            f"'{provider_type}' and no protocol"
+        )
+    normalized = protocol.lower()
+    if normalized not in PROTOCOL_FORMATS:
+        die(
+            f"`opencode.providers.{name}.protocol` is '{protocol}'. "
+            "Use openai, openai-compatible, anthropic, completions, "
+            "messages, or responses"
+        )
+    return normalized
+
+
+def provider_format(protocol):
+    return PROTOCOL_FORMATS[protocol]
+
+
+def model_definition(models, model_ref):
+    value = models.get(model_ref.model)
+    if value is None:
+        return {}
+    return require_object(value, model_path(model_ref))
+
+
+def model_variants(model, model_ref):
+    variants = model.get("variants")
+    if variants is None:
+        return {}
+    return require_object(variants, f"{model_path(model_ref)}.variants")
+
+
+def model_variant_bodies(model, model_ref):
+    variants = model_variants(model, model_ref)
+    if not variants:
+        die(f"`{model_path(model_ref)}` defines no variants")
+    bodies = {}
+    defaults = []
+    for name, value in variants.items():
+        if not isinstance(name, str) or not name:
+            die(
+                f"`{model_path(model_ref)}.variants` holds an "
+                "invalid variant name"
+            )
+        body = dict(
+            require_object(value, f"{model_path(model_ref)}.variants.{name}")
+        )
+        is_default = body.pop("default", False)
+        if not isinstance(is_default, bool):
+            die(
+                f"`{model_path(model_ref)}.variants.{name}.default` "
+                "must be a boolean"
+            )
+        if is_default:
+            defaults.append(name)
+        bodies[name] = body
+    if not defaults:
+        die(
+            f"`{model_path(model_ref)}.variants` has no variant marked "
+            "`default: true`"
+        )
+    if len(defaults) > 1:
+        names = ", ".join(defaults)
+        die(
+            f"`{model_path(model_ref)}.variants` marks more than one "
+            f"variant as default: {names}. Mark exactly one"
+        )
+    return defaults[0], bodies
+
+
+def upstream_model(model, model_ref):
+    value = optional_text(
+        model.get("upstream_model"),
+        f"{model_path(model_ref)}.upstream_model",
+    )
+    return value or model_ref.model
+
+
+def model_rates(model, model_ref):
+    value = model.get("rates")
+    if value is None:
+        return {}
+    rates = require_object(value, f"{model_path(model_ref)}.rates")
+    return rates
+
+
+def model_limits(model, model_ref):
+    value = model.get("limits")
+    if value is None:
+        return {}
+    return require_object(value, f"{model_path(model_ref)}.limits")
+
+
+def model_tags(model, model_ref):
+    value = model.get("tags")
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        die(f"{model_path(model_ref)}.tags must be a list")
+    tags = []
+    for tag in value:
+        if not isinstance(tag, str) or not tag:
+            die(f"{model_path(model_ref)}.tags holds an invalid tag")
+        if tag not in tags:
+            tags.append(tag)
+    return tags
+
+
+def canonical_model_name(model, model_ref):
+    value = optional_text(
+        model.get("canonical_name"),
+        f"{model_path(model_ref)}.canonical_name",
+    )
+    if value is None:
+        return None
+    provider, separator, name = value.partition("/")
+    if not separator or not provider or not name:
+        die(
+            f"{model_path(model_ref)}.canonical_name must be "
+            "'<provider>/<model>'"
+        )
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", provider):
+        die(
+            f"{model_path(model_ref)}.canonical_name has an invalid "
+            "provider"
+        )
+    return provider, name
+
+
+def models_dev_thinking_tags(entry):
+    capabilities = entry.get("capabilities")
+    if not isinstance(capabilities, dict):
+        return []
+    reasoning = capabilities.get("reasoning")
+    if not isinstance(reasoning, dict):
+        return []
+    family = entry.get("family")
+    if not isinstance(family, str) or not family.startswith("claude-"):
+        return []
+    if isinstance(reasoning.get("budget"), dict):
+        return ["legacy_thinking"]
+    effort = reasoning.get("effort")
+    if isinstance(effort, list) and effort:
+        return ["adaptive_thinking"]
+    return []
+
+
+def normalize_rates(rates):
+    result = {}
+    pairs = (
+        ("input", "input"),
+        ("output", "output"),
+        ("cache_read", "cacheRead"),
+        ("cacheRead", "cacheRead"),
+        ("cache_write", "cacheWrite"),
+        ("cacheWrite", "cacheWrite"),
+        ("reasoning", "reasoning"),
+    )
+    for source, target in pairs:
+        if source not in rates:
+            continue
+        value = rates[source]
+        if not is_number(value):
+            die(f"rate `{source}` must be a number")
+        result[target] = str(value)
+    return result
+
+
+def normalize_limits(limits):
+    result = {}
+    for key in ("context", "input", "output"):
+        if key not in limits:
+            continue
+        value = limits[key]
+        if not isinstance(value, int) or isinstance(value, bool):
+            die(f"limit `{key}` must be an integer")
+        result[key] = value
+    return result
+
+
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def normalize_budget_action(value, name):
+    if value is None:
+        return DEFAULT_BUDGET_ACTION
+    if not isinstance(value, str):
+        die(f"`{name}` must be `Audit` or `Block`")
+    normalized = value.strip().lower()
+    if normalized == "audit":
+        return "Audit"
+    if normalized == "block":
+        return "Block"
+    die(f"`{name}` must be `Audit` or `Block`")
+
+
+def cel_text(value):
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def sanitize_target_part(text):
+    sanitized = re.sub(r"[^a-z0-9.-]", "-", text.lower())
+    sanitized = re.sub(r"-{2,}", "-", sanitized)
+    sanitized = re.sub(r"\.{2,}", ".", sanitized)
+    sanitized = sanitized.strip("-.")
+    if not sanitized:
+        sanitized = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+    return sanitized
+
+
+def cap_name(name):
+    if len(name) <= 253:
+        return name
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+    return f"{name[:240].rstrip('-.')}-{digest}"
+
+
+def target_name(mcp_name, profile):
+    return cap_name(
+        f"{sanitize_target_part(mcp_name)}-{sanitize_target_part(profile)}"
+    )
+
+
+def opencode_provider_name(provider_name):
+    return cap_name(f"{PUBLIC_PROVIDER}-{sanitize_target_part(provider_name)}")
+
+
+def backing_model_name(provider_display_name, public_name):
+    name = f"{public_name} ({provider_display_name})"
+    name = re.sub(r"[*/#?]", "-", name)
+    return cap_name(name)
+
+
+def normalize_opencode_name(name):
+    return re.sub(r"[^A-Za-z0-9_-]", "_", name)
+
+
+def opencode_tool_action(profile, mcp_name, tool_pattern):
+    target = target_name(mcp_name, profile)
+    if tool_pattern.endswith("*"):
+        prefix = tool_pattern[:-1]
+        gateway_prefix = f"{target}_{prefix}"
+        normalized = normalize_opencode_name(gateway_prefix)
+        return f"{OPENCODE_MCP_SERVER}_{normalized}*"
+    gateway_tool = f"{target}_{tool_pattern}"
+    normalized = normalize_opencode_name(gateway_tool)
+    return f"{OPENCODE_MCP_SERVER}_{normalized}"
+
+
+def opencode_permission(profile, mcp_name, tool_pattern):
+    return {
+        "action": opencode_tool_action(profile, mcp_name, tool_pattern),
+        "resource": "*",
+        "effect": "allow",
+    }
+
+
+def opencode_fast_permission(label, profile, mcp_name, tool_name):
+    return {
+        "name": label,
+        "action": opencode_tool_action(profile, mcp_name, tool_name),
+        "resource": "*",
+    }
+
+
+def mcp_tool_policy(mcp_name, mcp):
+    tool_list = mcp.get("tools")
+    if not isinstance(tool_list, list):
+        die(f"`opencode.mcps.{mcp_name}.tools` must be a list")
+    for tool in tool_list:
+        if not isinstance(tool, str) or not tool:
+            die(f"`opencode.mcps.{mcp_name}.tools` holds an invalid tool name")
+        if tool == "*":
+            die(
+                f"`opencode.mcps.{mcp_name}.tools` must name each "
+                "reviewed tool or a name prefix, not `*`"
+            )
+    fast_value = mcp.get("fast_tools")
+    if fast_value is None:
+        fast_value = []
+    if not isinstance(fast_value, list):
+        die(f"`opencode.mcps.{mcp_name}.fast_tools` must be a list")
+    fast_entries = []
+    fast_names = []
+    for entry in fast_value:
+        if not isinstance(entry, str):
+            die(
+                f"`opencode.mcps.{mcp_name}.fast_tools` holds an invalid entry"
+            )
+        label, separator, tool = entry.partition(":")
+        if not separator or not label or not tool:
+            die(
+                f"`opencode.mcps.{mcp_name}.fast_tools` entry "
+                f"'{entry}' is not `name:tool` text"
+            )
+        if ":" in tool:
+            die(
+                f"`opencode.mcps.{mcp_name}.fast_tools` entry "
+                f"'{entry}' holds a colon in the tool name"
+            )
+        if tool == "*" or tool.endswith("*"):
+            die(
+                f"`opencode.mcps.{mcp_name}.fast_tools` entry "
+                f"'{entry}' must name one tool, not a prefix"
+            )
+        if tool in fast_names:
+            die(
+                f"`opencode.mcps.{mcp_name}.fast_tools` names the tool "
+                f"'{tool}' more than once"
+            )
+        fast_entries.append((label, tool))
+        fast_names.append(tool)
+    for tool in fast_names:
+        for pattern in tool_list:
+            if pattern.endswith("*") and tool.startswith(pattern[:-1]):
+                die(
+                    f"the fast tool '{tool}' of "
+                    f"`opencode.mcps.{mcp_name}` is covered by the "
+                    f"prefix '{pattern}' in `tools`. List it as a "
+                    "concrete tool instead"
+                )
+    all_tools = list(tool_list)
+    for tool in fast_names:
+        if tool not in all_tools:
+            all_tools.append(tool)
+    allow_tools = [tool for tool in tool_list if tool not in fast_names]
+    return allow_tools, fast_entries, all_tools
+
+
+# -----------------------------------------------------------------------------
+# Building the gateway configuration.
+# -----------------------------------------------------------------------------
+
+
+class GatewayBuild:
+    def __init__(self, config, hash_value, plans, used_mcps):
+        self.config = config
+        self.hash_value = hash_value
+        self.plans = plans
+        self.used_mcps = used_mcps
+
+
+def build_gateway(paths, opencode):
+    gateway = require_object(opencode.get("gateway"), "opencode.gateway")
+    profiles = profile_names(opencode)
+    providers = optional_object(
+        opencode.get("providers"), "opencode.providers"
+    )
+    mcps = optional_object(opencode.get("mcps"), "opencode.mcps")
+
+    provider_display_names = {}
+    display_name_owners = {}
+    opencode_provider_owners = {}
+    for provider_name, provider_value in providers.items():
+        provider = require_object(
+            provider_value, f"opencode.providers.{provider_name}"
+        )
+        display_name = require_text(
+            provider.get("name"), f"opencode.providers.{provider_name}.name"
+        )
+        other_display_name = display_name_owners.get(display_name)
+        if other_display_name is not None:
+            die(
+                f"providers '{other_display_name}' and '{provider_name}' "
+                f"share the name '{display_name}'"
+            )
+        display_name_owners[display_name] = provider_name
+        provider_display_names[provider_name] = display_name
+        opencode_provider = opencode_provider_name(provider_name)
+        other_provider = opencode_provider_owners.get(opencode_provider)
+        if other_provider is not None:
+            die(
+                f"providers '{other_provider}' and '{provider_name}' "
+                f"share the OpenCode provider ID '{opencode_provider}'"
+            )
+        opencode_provider_owners[opencode_provider] = provider_name
+        provider_models = optional_object(
+            provider.get("models"),
+            f"opencode.providers.{provider_name}.models",
+        )
+        if not provider_models:
+            die(f"`opencode.providers.{provider_name}` defines no models")
+        for model_name in provider_models:
+            model_ref = ModelRef(provider_name, model_name, None)
+            definition = model_definition(provider_models, model_ref)
+            model_display_name(definition, model_ref)
+            model_variant_bodies(definition, model_ref)
+
+    ui_user = require_text(gateway.get("ui_user"), "opencode.gateway.ui_user")
+    ui_password = require_text(
+        gateway.get("ui_password"), "opencode.gateway.ui_password"
+    )
+    budget_window = (
+        optional_text(
+            gateway.get("budget_window"),
+            "opencode.gateway.budget_window",
+        )
+        or DEFAULT_BUDGET_WINDOW
+    )
+    budget_action = normalize_budget_action(
+        gateway.get("on_budget"), "opencode.gateway.on_budget"
+    )
+    retention_days = gateway.get("retention_days")
+    if retention_days is None:
+        retention_days = DEFAULT_RETENTION_DAYS
+    if not isinstance(retention_days, int) or isinstance(retention_days, bool):
+        die("`opencode.gateway.retention_days` must be an integer")
+    if retention_days < 1:
+        die("`opencode.gateway.retention_days` must be at least 1")
+
+    used_providers = set()
+    used_mcps = set()
+    for name, value in profiles.items():
+        profile = require_object(value, f"opencode.profiles.{name}")
+        default_ref = parse_model_ref(
+            require_text(
+                profile.get("model"), f"opencode.profiles.{name}.model"
+            )
+        )
+        used_providers.update(
+            profile_provider_names(profile, name, default_ref.provider)
+        )
+        for mcp_name in profile_mcp_names(profile, name):
+            used_mcps.add(mcp_name)
+
+    provider_defs = {}
+    for name in sorted(used_providers):
+        provider = providers.get(name)
+        if provider is None:
+            die(f"`opencode.providers.{name}` does not exist")
+        provider = require_object(provider, f"opencode.providers.{name}")
+        provider_defs[name] = provider
+
+    mcp_defs = {}
+    for name in sorted(used_mcps):
+        mcp = mcps.get(name)
+        if mcp is None:
+            die(f"`opencode.mcps.{name}` does not exist")
+        mcp_defs[name] = require_object(mcp, f"opencode.mcps.{name}")
+
+    secrets = {}
+    provider_entries = []
+    for name in sorted(provider_defs):
+        provider = provider_defs[name]
+        protocol = protocol_for_provider(name, provider)
+        api_key = require_text(
+            provider.get("api_key"), f"opencode.providers.{name}.api_key"
+        )
+        secret_path = os.path.join(paths.provider_secrets_dir, name)
+        secrets[secret_path] = api_key
+        container_secret_path = f"/run/oc-secrets/providers/{name}"
+        entry = build_provider_entry(
+            name,
+            provider,
+            protocol,
+            container_secret_path,
+            provider_display_names[name],
+        )
+        provider_entries.append(entry)
+
+    for name in sorted(mcp_defs):
+        mcp = mcp_defs[name]
+        if mcp_oauth_config(name, mcp) is not None:
+            continue
+        token = require_text(mcp.get("token"), f"opencode.mcps.{name}.token")
+        secret_path = os.path.join(paths.mcp_secrets_dir, name)
+        secrets[secret_path] = token
+
+    keys = {}
+    key_hashes = {}
+    for name in profiles:
+        key_path = os.path.join(paths.keys_dir, name)
+        key = read_or_create_key(key_path)
+        keys[name] = key
+        key_hashes[name] = (
+            "sha256:" + hashlib.sha256(key.encode("utf-8")).hexdigest()
+        )
+
+    models_entries = []
+    virtual_targets = {}
+    catalog = {}
+    plans = {}
+    profile_public_models = {}
+    mcp_targets = []
+    authorization_rules = []
+
+    model_details = {}
+    provider_model_names = {}
+    backing_name_owners = {}
+    for provider_name in sorted(provider_defs):
+        provider = provider_defs[provider_name]
+        provider_models = optional_object(
+            provider.get("models"),
+            f"opencode.providers.{provider_name}.models",
+        )
+        for model_name in provider_models:
+            model_ref = ModelRef(provider_name, model_name, None)
+            definition = model_definition(provider_models, model_ref)
+            default_variant, variant_bodies = model_variant_bodies(
+                definition, model_ref
+            )
+            public_name = model_display_name(definition, model_ref)
+            provider_names_for_models = provider_model_names.setdefault(
+                provider_name, {}
+            )
+            other_model = provider_names_for_models.get(public_name)
+            if other_model is not None:
+                die(
+                    f"models '{provider_name}/{other_model}' and "
+                    f"'{provider_name}/{model_name}' share the model name "
+                    f"'{public_name}'"
+                )
+            provider_names_for_models[public_name] = model_name
+            backing_name = backing_model_name(
+                provider_display_names[provider_name], public_name
+            )
+            other_backing = backing_name_owners.get(backing_name)
+            if other_backing is not None:
+                die(
+                    f"models '{other_backing[0]}/{other_backing[1]}' and "
+                    f"'{provider_name}/{model_name}' share the gateway "
+                    f"model name '{backing_name}'"
+                )
+            backing_name_owners[backing_name] = (provider_name, model_name)
+            upstream = upstream_model(definition, model_ref)
+            defaults = definition.get("params") or {}
+            defaults = require_object(
+                defaults,
+                f"{model_path(model_ref)}.params",
+            )
+            model_entry = {
+                "id": backing_name,
+                "name": backing_name,
+                "displayName": backing_name,
+                "visibility": "internal",
+                "provider": {
+                    "reference": provider_display_names[provider_name]
+                },
+                "finalTransformation": {"model": cel_text(upstream)},
+            }
+            if defaults:
+                model_entry["defaults"] = defaults
+            models_entries.append(model_entry)
+            model_details[(provider_name, model_name)] = {
+                "model_ref": model_ref,
+                "definition": definition,
+                "public_name": public_name,
+                "backing_name": backing_name,
+                "default_variant": default_variant,
+                "variant_bodies": variant_bodies,
+            }
+            rates = normalize_rates(model_rates(definition, model_ref))
+            limits = normalize_limits(model_limits(definition, model_ref))
+            tags = model_tags(definition, model_ref)
+            canonical = canonical_model_name(definition, model_ref)
+            for tag in models_dev_tags(paths, canonical):
+                if tag not in tags:
+                    tags.append(tag)
+            if rates or limits:
+                add_catalog_entry(
+                    catalog,
+                    provider_display_names[provider_name],
+                    upstream,
+                    rates,
+                    limits,
+                )
+            if tags:
+                add_catalog_entry(
+                    catalog,
+                    provider_display_names[provider_name],
+                    backing_name,
+                    {},
+                    {},
+                    tags,
+                )
+
+    for name, value in profiles.items():
+        profile = require_object(value, f"opencode.profiles.{name}")
+        default_ref = parse_model_ref(
+            require_text(
+                profile.get("model"), f"opencode.profiles.{name}.model"
+            )
+        )
+        provider_names = profile_provider_names(
+            profile, name, default_ref.provider
+        )
+        exposed_models = {}
+        for provider_name in provider_names:
+            provider = provider_defs[provider_name]
+            provider_models = optional_object(
+                provider.get("models"),
+                f"opencode.providers.{provider_name}.models",
+            )
+            if not provider_models:
+                die(
+                    f"`opencode.profiles.{name}.providers` lists provider "
+                    f"'{provider_name}', which defines no models under "
+                    f"`opencode.providers.{provider_name}.models`"
+                )
+            for model_name in provider_models:
+                detail = model_details[(provider_name, model_name)]
+                public_name = detail["public_name"]
+                exposed_models.setdefault(public_name, []).append(detail)
+
+        default_detail = model_details.get(
+            (default_ref.provider, default_ref.model)
+        )
+        if default_detail is None:
+            die(
+                f"model '{default_ref.model}' of provider "
+                f"'{default_ref.provider}' is not listed under "
+                f"`opencode.providers.{default_ref.provider}.models`"
+            )
+        default_public_name = default_detail["public_name"]
+        default_model_variant = default_detail["default_variant"]
+        default_variant_bodies = default_detail["variant_bodies"]
+        if default_ref.variant is None:
+            startup_variant = default_model_variant
+        elif default_ref.variant in default_variant_bodies:
+            startup_variant = default_ref.variant
+        else:
+            available = ", ".join(default_variant_bodies)
+            die(
+                f"model '{default_ref.model}' of provider "
+                f"'{default_ref.provider}' has no variant "
+                f"'{default_ref.variant}'. Available: {available}"
+            )
+
+        for public_name, details in exposed_models.items():
+            for detail in details:
+                model_ref = detail["model_ref"]
+                opencode_provider = opencode_provider_name(model_ref.provider)
+                when = (
+                    f"apiKey.owner == {cel_text(name)} && "
+                    f"request.headers["
+                    f"{cel_text(OPENCODE_PROVIDER_HEADER.lower())}] == "
+                    f"{cel_text(opencode_provider)}"
+                )
+                virtual_targets.setdefault(public_name, []).append(
+                    {
+                        "when": when,
+                        "model": detail["backing_name"],
+                    }
+                )
+            virtual_targets.setdefault(public_name, []).append(
+                {
+                    "when": f"apiKey.owner == {cel_text(name)}",
+                    "model": details[0]["backing_name"],
+                }
+            )
+
+        profile_mcps = profile_mcp_names(profile, name)
+        inferred_permissions = []
+        fast_permissions = []
+        for mcp_name in profile_mcps:
+            mcp = mcp_defs[mcp_name]
+            allow_tools, fast_entries, all_tools = mcp_tool_policy(
+                mcp_name, mcp
+            )
+            target = build_mcp_target(mcp_name, name, mcp, paths)
+            mcp_targets.append(target)
+            authorization_rules.extend(
+                build_authorization_rules(
+                    mcp_name, name, target["name"], all_tools
+                )
+            )
+            for tool in allow_tools:
+                inferred_permissions.append(
+                    opencode_permission(name, mcp_name, tool)
+                )
+            for label, tool in fast_entries:
+                fast_permissions.append(
+                    opencode_fast_permission(label, name, mcp_name, tool)
+                )
+
+        client_providers = {}
+        for public_name, details in exposed_models.items():
+            for detail in details:
+                model_ref = detail["model_ref"]
+                opencode_provider = opencode_provider_name(model_ref.provider)
+                entry = client_providers.get(opencode_provider)
+                if entry is None:
+                    entry = {
+                        "name": provider_display_names[model_ref.provider],
+                        "package": OPENCODE_PACKAGE,
+                        "settings": {
+                            "baseURL": (
+                                f"http://agentgateway:{GATEWAY_PORT}/v1"
+                            )
+                        },
+                        "headers": {
+                            "Authorization": (
+                                "Bearer {env:AGENT_GATEWAY_TOKEN}"
+                            ),
+                            OPENCODE_PROVIDER_HEADER: opencode_provider,
+                        },
+                        "models": {},
+                    }
+                    client_providers[opencode_provider] = entry
+                entry["models"][public_name] = build_model_config(
+                    public_name,
+                    model_ref,
+                    detail["definition"],
+                    detail["default_variant"],
+                    detail["variant_bodies"],
+                )
+        plan = build_client_plan(
+            name,
+            opencode_provider_name(default_ref.provider),
+            default_public_name,
+            startup_variant,
+            client_providers,
+        )
+        plan["permissions"] = inferred_permissions
+        plan["fast_permissions"] = fast_permissions
+        plans[name] = plan
+        profile_public_models[name] = list(exposed_models)
+
+    keys_entries = []
+    for name, value in profiles.items():
+        profile = require_object(value, f"opencode.profiles.{name}")
+        keys_entries.append(
+            build_key_entry(
+                name,
+                profile,
+                key_hashes[name],
+                budget_window,
+                budget_action,
+                paths.username,
+                profile_public_models[name],
+            )
+        )
+
+    config = {
+        "config": {
+            "adminAddr": "off",
+            "statsAddr": "off",
+            "database": {"url": f"sqlite:///state/{DATABASE_FILE_NAME}"},
+            "logging": {
+                "database": {"enabled": True},
+                "format": "json",
+            },
+            "standardAttributes": {
+                "user": "apiKey.owner",
+                "group": "apiKey.group",
+            },
+            "storage": {"mode": "readOnly"},
+        },
+        "frontendPolicies": {"accessLog": {"database": {"llm": "metadata"}}},
+        "gateways": {
+            "default": {
+                "port": GATEWAY_PORT,
+                "bindAddress": "0.0.0.0",
+                "apiKey": {
+                    "mode": "strict",
+                    "location": {
+                        "header": {
+                            "name": "authorization",
+                            "prefix": "Bearer ",
+                        }
+                    },
+                    "keys": keys_entries,
+                },
+            },
+            "admin-ui": {
+                "port": GATEWAY_UI_PORT,
+                "bindAddress": "0.0.0.0",
+            },
+        },
+        "llm": {
+            "gateways": ["default"],
+            "providers": provider_entries,
+            "models": models_entries,
+            "virtualModels": [
+                {
+                    "name": public_name,
+                    "routing": {"conditional": {"targets": targets}},
+                }
+                for public_name, targets in virtual_targets.items()
+            ],
+        },
+        "mcp": {
+            "gateways": ["default"],
+            "prefixMode": "always",
+            "failureMode": "failClosed",
+            "targets": mcp_targets,
+        },
+        "ui": {
+            "gateways": ["admin-ui"],
+            "policies": {
+                "basicAuth": {
+                    "mode": "strict",
+                    "htpasswd": {"file": "/run/oc-gateway/htpasswd"},
+                    "realm": UI_REALM,
+                }
+            },
+        },
+    }
+    if authorization_rules:
+        config["mcp"]["policies"] = {
+            "mcpAuthorization": {"rules": authorization_rules}
+        }
+    if catalog:
+        config["config"]["modelCatalog"] = [{"inline": {"providers": catalog}}]
+
+    content = json.dumps(config, indent=2, sort_keys=True) + "\n"
+    hash_source = [content]
+    for path in sorted(secrets):
+        hash_source.append(path + "\0" + secrets[path])
+    for name in sorted(keys):
+        hash_source.append(name + "\0" + keys[name])
+    hash_source.append("htpasswd\0" + build_htpasswd(ui_user, ui_password))
+    hash_value = hashlib.sha256(
+        "\0".join(hash_source).encode("utf-8")
+    ).hexdigest()
+
+    return GatewayBuild(config, hash_value, plans, used_mcps), secrets
+
+
+def profile_mcp_names(profile, name):
+    value = profile.get("mcps")
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        die(f"`opencode.profiles.{name}.mcps` must be a list")
+    names = []
+    for item in value:
+        if not isinstance(item, str) or not item:
+            die(f"`opencode.profiles.{name}.mcps` holds an invalid name")
+        if item not in names:
+            names.append(item)
+    return names
+
+
+def profile_provider_names(profile, name, default_provider):
+    value = profile.get("providers")
+    if value is None:
+        return [default_provider]
+    if not isinstance(value, list):
+        die(f"`opencode.profiles.{name}.providers` must be a list")
+    names = []
+    for item in value:
+        if not isinstance(item, str) or not item:
+            die(f"`opencode.profiles.{name}.providers` holds an invalid name")
+        if item not in names:
+            names.append(item)
+    if not names:
+        die(f"`opencode.profiles.{name}.providers` is empty")
+    if default_provider not in names:
+        die(
+            f"the model of profile '{name}' uses provider "
+            f"'{default_provider}', which is not in "
+            f"`opencode.profiles.{name}.providers`"
+        )
+    return names
+
+
+def build_provider_entry(
+    provider_name, provider, protocol, secret_path, gateway_name
+):
+    provider_type = require_text(
+        provider.get("type"), f"opencode.providers.{provider_name}.type"
+    ).lower()
+    params = provider.get("params")
+    if params is None:
+        params = {}
+    else:
+        params = require_object(
+            params, f"opencode.providers.{provider_name}.params"
+        )
+    defaults = dict(params)
+    defaults.pop("apiKey", None)
+    defaults.pop("baseUrl", None)
+    connection = {"apiKey": {"file": secret_path}}
+    base_url = optional_text(
+        provider.get("base_url"),
+        f"opencode.providers.{provider_name}.base_url",
+    )
+    if base_url is None:
+        base_url = BUILTIN_BASE_URLS.get(provider_type)
+        if base_url is None:
+            die(
+                f"`opencode.providers.{provider_name}.base_url` is required "
+                "for a custom provider"
+            )
+    connection["baseUrl"] = base_url
+    formats = BUILTIN_FORMATS.get(provider_type)
+    if formats is None:
+        formats = (provider_format(protocol),)
+    entry = {
+        "name": gateway_name,
+        "provider": {
+            "custom": {
+                "formats": [{"type": format} for format in formats],
+                "providerOverride": gateway_name,
+            }
+        },
+        "params": connection,
+    }
+    provider_defaults = {}
+    if defaults:
+        provider_defaults["defaults"] = defaults
+    if "messages" in formats:
+        # The Messages API requires a version header on every request.
+        provider_defaults["requestHeaders"] = {
+            "set": {ANTHROPIC_VERSION_HEADER: ANTHROPIC_VERSION}
+        }
+    if provider_defaults:
+        entry["defaults"] = provider_defaults
+    return entry
+
+
+def model_display_name(definition, model_ref):
+    name = require_text(
+        definition.get("name"),
+        f"{model_path(model_ref)}.name",
+    )
+    for character in ("/", "#", "*"):
+        if character in name:
+            die(
+                f"`{model_path(model_ref)}.name` must not contain "
+                f"'{character}'"
+            )
+    return name
+
+
+def add_catalog_entry(catalog, provider, model, rates, limits, tags=None):
+    identity = provider
+    provider_catalog = catalog.setdefault(identity, {"models": {}})
+    model_catalog = provider_catalog["models"].setdefault(model, {})
+    if rates:
+        model_catalog.setdefault("rates", {}).update(rates)
+    if limits:
+        model_catalog.setdefault("limits", {}).update(limits)
+    if tags:
+        model_catalog_tags = model_catalog.setdefault("tags", [])
+        for tag in tags:
+            if tag not in model_catalog_tags:
+                model_catalog_tags.append(tag)
+
+
+def build_mcp_target(mcp_name, profile, mcp, paths):
+    url = require_text(mcp.get("url"), f"opencode.mcps.{mcp_name}.url")
+    validate_mcp_url(url)
+    header = (
+        optional_text(mcp.get("header"), f"opencode.mcps.{mcp_name}.header")
+        or "Authorization"
+    )
+    prefix = mcp.get("prefix")
+    if prefix is None:
+        prefix = "Bearer "
+    if not isinstance(prefix, str):
+        die(f"`opencode.mcps.{mcp_name}.prefix` must be a string")
+    name = target_name(mcp_name, profile)
+    return {
+        "name": name,
+        "condition": f"apiKey.owner == {cel_text(profile)}",
+        "mcp": {"host": url},
+        "policies": {
+            "backendAuth": {
+                "credentials": [
+                    {
+                        "location": {
+                            "header": {
+                                "name": header,
+                                "prefix": prefix,
+                            }
+                        },
+                        "key": {"file": (f"/run/oc-secrets/mcps/{mcp_name}")},
+                    }
+                ]
+            }
+        },
+    }
+
+
+def validate_mcp_url(url):
+    parsed = urlsplit(url)
+    if not parsed.scheme or not parsed.netloc:
+        die(f"MCP URL '{url}' must be an absolute HTTP or HTTPS URL")
+    if parsed.scheme not in ("http", "https"):
+        die(f"MCP URL '{url}' must use http or https")
+
+
+def build_authorization_rules(mcp_name, profile, target, tools):
+    if not tools:
+        return [
+            {
+                "deny": (
+                    f"apiKey.owner == {cel_text(profile)} && "
+                    f"mcp.tool.target == {cel_text(target)}"
+                )
+            }
+        ]
+    rules = [
+        {
+            "allow": (
+                f"apiKey.owner == {cel_text(profile)} && "
+                'mcp.methodName == "initialize"'
+            )
+        },
+    ]
+    for tool in tools:
+        if tool.endswith("*"):
+            prefix = tool[:-1]
+            condition = f"mcp.tool.name.startsWith({cel_text(prefix)})"
+        else:
+            condition = f"mcp.tool.name == {cel_text(tool)}"
+        rules.append(
+            {
+                "allow": (
+                    f"apiKey.owner == {cel_text(profile)} && "
+                    f"mcp.tool.target == {cel_text(target)} && "
+                    f"{condition}"
+                )
+            }
+        )
+    return rules
+
+
+def build_key_entry(
+    name,
+    profile,
+    key_hash,
+    default_window,
+    default_action,
+    username,
+    allowed_models,
+):
+    group = optional_text(
+        profile.get("group"), f"opencode.profiles.{name}.group"
+    )
+    if group is None:
+        group = username
+    entry = {
+        "keyHash": key_hash,
+        "metadata": {
+            "name": name,
+            "owner": name,
+            "group": group,
+            "client": "opencode",
+        },
+        "allowedModels": list(allowed_models),
+    }
+    budget_usd = profile.get("budget_usd")
+    if budget_usd is not None:
+        if not is_number(budget_usd) or budget_usd < 0:
+            die(
+                f"`opencode.profiles.{name}.budget_usd` must be a "
+                "non-negative number"
+            )
+        window = (
+            optional_text(
+                profile.get("budget_window"),
+                f"opencode.profiles.{name}.budget_window",
+            )
+            or default_window
+        )
+        profile_action = profile.get("on_budget")
+        if profile_action is None:
+            action = default_action
+        else:
+            action = normalize_budget_action(
+                profile_action,
+                f"opencode.profiles.{name}.on_budget",
+            )
+        entry["budgets"] = [
+            {
+                "name": "monthly",
+                "limit": {"unit": "USD", "amount": budget_usd},
+                "window": {"rolling": window},
+                "onBudgetExceeded": action,
+            }
+        ]
+    return entry
+
+
+def build_model_config(
+    public_name, model_ref, definition, default_variant, variant_bodies
+):
+    limits = normalize_limits(model_limits(definition, model_ref))
+    rates = normalize_rates(model_rates(definition, model_ref))
+    model_config = {
+        "modelID": public_name,
+        "name": model_display_name(definition, model_ref),
+    }
+    default_body = variant_bodies[default_variant]
+    if default_body:
+        model_config["body"] = default_body
+    variant_configs = []
+    for variant_name, variant_body in variant_bodies.items():
+        variant_config = {"id": variant_name}
+        if variant_body:
+            variant_config["body"] = variant_body
+        variant_configs.append(variant_config)
+    model_config["variants"] = variant_configs
+    model_config["capabilities"] = {
+        "reasoning": {
+            "supported": True,
+            "effort": [
+                variant_config["id"] for variant_config in variant_configs
+            ],
+        }
+    }
+    if limits:
+        model_config["limit"] = limits
+    cost = {}
+    if "input" in rates:
+        cost["input"] = float(rates["input"])
+    if "output" in rates:
+        cost["output"] = float(rates["output"])
+    cache = {}
+    if "cacheRead" in rates:
+        cache["read"] = float(rates["cacheRead"])
+    if "cacheWrite" in rates:
+        cache["write"] = float(rates["cacheWrite"])
+    if cache:
+        cost["cache"] = cache
+    if "input" in cost and "output" in cost:
+        model_config["cost"] = cost
+    return model_config
+
+
+def build_client_plan(
+    profile,
+    default_provider,
+    default_public_name,
+    default_variant,
+    client_providers,
+):
+    mcp = {
+        "type": "remote",
+        "url": f"http://agentgateway:{GATEWAY_PORT}/mcp",
+        "headers": {"Authorization": "Bearer {env:AGENT_GATEWAY_TOKEN}"},
+        "oauth": False,
+    }
+    model_ref_text = f"{default_provider}/{default_public_name}"
+    if default_variant is not None:
+        model_ref_text += f"#{default_variant}"
+    return {
+        "profile": profile,
+        "model": model_ref_text,
+        "providers": client_providers,
+        "mcp": mcp,
+        "key_file": f"{profile}",
+    }
+
+
+# -----------------------------------------------------------------------------
+# OAuth MCP login and token refresh.
+# -----------------------------------------------------------------------------
+
+
+class OAuthError(Exception):
+    pass
+
+
+def mcp_oauth_config(mcp_name, mcp):
+    value = mcp.get("oauth")
+    token = mcp.get("token")
+    if value is None:
+        if token is not None:
+            return None
+        value = {}
+    if not MCP_NAME_PATTERN.fullmatch(mcp_name):
+        die(
+            f"MCP name '{mcp_name}' is not a valid OAuth MCP name. "
+            "Use letters, digits, '.', '_', and '-'"
+        )
+    oauth = require_object(value, f"opencode.mcps.{mcp_name}.oauth")
+    if "callback_port" in oauth:
+        die(
+            f"`opencode.mcps.{mcp_name}.oauth.callback_port` is not "
+            "supported. Set `redirect_uri` instead"
+        )
+    if token is not None:
+        die(
+            f"`opencode.mcps.{mcp_name}` sets both `token` and `oauth`. "
+            "Use one of them"
+        )
+    client_id = optional_text(
+        oauth.get("client_id"), f"opencode.mcps.{mcp_name}.oauth.client_id"
+    )
+    client_secret = optional_text(
+        oauth.get("client_secret"),
+        f"opencode.mcps.{mcp_name}.oauth.client_secret",
+    )
+    scope = optional_text(
+        oauth.get("scope"), f"opencode.mcps.{mcp_name}.oauth.scope"
+    )
+    redirect_uri = optional_text(
+        oauth.get("redirect_uri"),
+        f"opencode.mcps.{mcp_name}.oauth.redirect_uri",
+    )
+    if redirect_uri is None:
+        redirect_uri = OAUTH_DEFAULT_REDIRECT_URI
+    validate_oauth_url(
+        redirect_uri, f"opencode.mcps.{mcp_name}.oauth.redirect_uri"
+    )
+    metadata_url = optional_text(
+        oauth.get("auth_server_metadata_url"),
+        f"opencode.mcps.{mcp_name}.oauth.auth_server_metadata_url",
+    )
+    if metadata_url is not None:
+        validate_oauth_url(
+            metadata_url,
+            f"opencode.mcps.{mcp_name}.oauth.auth_server_metadata_url",
+        )
+    resource = optional_text(
+        oauth.get("resource"), f"opencode.mcps.{mcp_name}.oauth.resource"
+    )
+    return {
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "scope": scope,
+        "redirect_uri": redirect_uri,
+        "auth_server_metadata_url": metadata_url,
+        "resource": resource,
+    }
+
+
+def validate_oauth_url(url, name):
+    parsed = urlsplit(url)
+    if not parsed.scheme or not parsed.netloc:
+        die(f"`{name}` must be an absolute URL")
+    if parsed.scheme not in ("http", "https"):
+        die(f"`{name}` must use http or https")
+
+
+def oauth_mcp_defs(opencode):
+    mcps = optional_object(opencode.get("mcps"), "opencode.mcps")
+    result = {}
+    for name, value in mcps.items():
+        mcp = require_object(value, f"opencode.mcps.{name}")
+        oauth = mcp_oauth_config(name, mcp)
+        if oauth is not None:
+            result[name] = (mcp, oauth)
+    return result
+
+
+def oauth_state_path(paths, mcp_name):
+    return os.path.join(paths.oauth_dir, mcp_name + ".json")
+
+
+def oauth_token_path(paths, mcp_name):
+    return os.path.join(paths.mcp_secrets_dir, mcp_name)
+
+
+def read_oauth_state(paths, mcp_name):
+    path = oauth_state_path(paths, mcp_name)
+    try:
+        text = read_private_file(path)
+    except FileNotFoundError:
+        return None
+    try:
+        state = json.loads(text)
+    except ValueError as error:
+        die(f"{path} is not valid JSON: {error}")
+    if not isinstance(state, dict):
+        die(f"{path} is not a JSON object")
+    return state
+
+
+def write_oauth_state(paths, mcp_name, state):
+    write_private_file(
+        oauth_state_path(paths, mcp_name),
+        json.dumps(state, indent=2, sort_keys=True) + "\n",
+    )
+
+
+def write_oauth_access_token(paths, mcp_name, access_token):
+    write_private_file(oauth_token_path(paths, mcp_name), access_token + "\n")
+
+
+def oauth_http(method, url, *, headers=None, data=None, timeout=None):
+    request_headers = {
+        "User-Agent": OAUTH_USER_AGENT,
+        "Accept": "application/json",
+    }
+    if headers:
+        request_headers.update(headers)
+    body = None
+    if data is not None:
+        if isinstance(data, dict):
+            body = urllib.parse.urlencode(data).encode("utf-8")
+            request_headers.setdefault(
+                "Content-Type", "application/x-www-form-urlencoded"
+            )
+        elif isinstance(data, str):
+            body = data.encode("utf-8")
+            request_headers.setdefault("Content-Type", "application/json")
+        else:
+            body = data
+    if timeout is None:
+        timeout = OAUTH_HTTP_TIMEOUT_SECONDS
+    request = urllib.request.Request(
+        url, data=body, method=method, headers=request_headers
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            text = response.read().decode("utf-8", "replace")
+            return response.status, text, dict(response.headers.items())
+    except urllib.error.HTTPError as error:
+        text = error.read().decode("utf-8", "replace")
+        error_headers = dict(error.headers.items()) if error.headers else {}
+        return error.code, text, error_headers
+    except (OSError, ValueError) as error:
+        raise OAuthError(f"cannot reach {url}: {error}") from error
+
+
+def oauth_http_json(method, url, *, headers=None, data=None, timeout=None):
+    status, text, _ = oauth_http(
+        method, url, headers=headers, data=data, timeout=timeout
+    )
+    try:
+        body = json.loads(text)
+    except ValueError:
+        body = None
+    if status < 200 or status >= 300:
+        detail = text.strip()[:500] or "empty response"
+        raise OAuthError(f"{url} returned HTTP {status}: {detail}")
+    if not isinstance(body, dict):
+        raise OAuthError(f"{url} returned no JSON object")
+    return body
+
+
+def header_value(headers, name):
+    wanted = name.lower()
+    for key, value in headers.items():
+        if key.lower() == wanted:
+            return value
+    return None
+
+
+def parse_www_authenticate_params(value):
+    params = {}
+    if not value:
+        return params
+    for match in re.finditer(r'([A-Za-z0-9_-]+)="([^"]*)"', value):
+        params[match.group(1).lower()] = match.group(2)
+    return params
+
+
+def oauth_challenge(mcp_url):
+    body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "oc-gateway"},
+            },
+        }
+    )
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    try:
+        status, _, response_headers = oauth_http(
+            "POST",
+            mcp_url,
+            headers=headers,
+            data=body,
+            timeout=OAUTH_CHALLENGE_TIMEOUT_SECONDS,
+        )
+    except OAuthError:
+        return None, None
+    if status not in (400, 401, 403):
+        return None, None
+    params = parse_www_authenticate_params(
+        header_value(response_headers, "www-authenticate")
+    )
+    return params.get("resource_metadata"), params.get("scope")
+
+
+def protected_resource_urls(mcp_url):
+    parsed = urlsplit(mcp_url)
+    base = f"{parsed.scheme}://{parsed.netloc}"
+    path = parsed.path.rstrip("/")
+    urls = []
+    if path:
+        urls.append(f"{base}/.well-known/oauth-protected-resource{path}")
+    urls.append(f"{base}/.well-known/oauth-protected-resource")
+    return urls
+
+
+def discover_protected_resource(mcp_url, resource_metadata_url=None):
+    candidates = []
+    if resource_metadata_url:
+        candidates.append(resource_metadata_url)
+    candidates.extend(protected_resource_urls(mcp_url))
+    errors = []
+    for url in candidates:
+        try:
+            body = oauth_http_json("GET", url)
+        except OAuthError as error:
+            errors.append(str(error))
+            continue
+        if isinstance(body.get("authorization_servers"), list):
+            return body
+    try:
+        status, _, headers = oauth_http(
+            "GET",
+            mcp_url,
+            headers={"Accept": "application/json, text/event-stream"},
+        )
+    except OAuthError as error:
+        errors.append(str(error))
+        status, headers = None, {}
+    if status in (400, 401, 403, 404, 405):
+        found = parse_www_authenticate_params(
+            header_value(headers, "www-authenticate")
+        ).get("resource_metadata")
+        if found and found not in candidates:
+            try:
+                body = oauth_http_json("GET", found)
+            except OAuthError as error:
+                errors.append(str(error))
+            else:
+                if isinstance(body.get("authorization_servers"), list):
+                    return body
+    detail = "; ".join(errors)
+    raise OAuthError(
+        f"cannot discover OAuth protected resource metadata: {detail}"
+    )
+
+
+def authorization_server_metadata_urls(issuer):
+    base = issuer.rstrip("/")
+    return [
+        f"{base}/.well-known/oauth-authorization-server",
+        f"{base}/.well-known/openid-configuration",
+    ]
+
+
+def discover_authorization_server(issuer, metadata_url):
+    urls = (
+        [metadata_url]
+        if metadata_url
+        else authorization_server_metadata_urls(issuer)
+    )
+    errors = []
+    for url in urls:
+        try:
+            body = oauth_http_json("GET", url)
+        except OAuthError as error:
+            errors.append(str(error))
+            continue
+        if body.get("authorization_endpoint") and body.get("token_endpoint"):
+            return body
+        errors.append(f"{url} has no authorization or token endpoint")
+    detail = "; ".join(errors)
+    raise OAuthError(
+        f"cannot discover OAuth authorization server metadata: {detail}"
+    )
+
+
+def oauth_token_auth_method(metadata, client_secret):
+    methods = metadata.get("token_endpoint_auth_methods_supported")
+    if not isinstance(methods, list) or not methods:
+        methods = []
+    if client_secret:
+        if not methods or "client_secret_post" in methods:
+            return "client_secret_post"
+        if "client_secret_basic" in methods:
+            return "client_secret_basic"
+        return "client_secret_post"
+    return "none"
+
+
+def register_oauth_client(metadata, redirect_uri, scope):
+    endpoint = metadata.get("registration_endpoint")
+    if not isinstance(endpoint, str) or not endpoint:
+        raise OAuthError(
+            "the server has no client registration endpoint. Set `client_id`"
+        )
+    methods = metadata.get("token_endpoint_auth_methods_supported")
+    if not isinstance(methods, list):
+        methods = []
+    if "none" in methods or not methods:
+        method = "none"
+    elif "client_secret_post" in methods:
+        method = "client_secret_post"
+    else:
+        method = "client_secret_post"
+    payload = {
+        "client_name": "OpenCode Agentgateway",
+        "redirect_uris": [redirect_uri],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": method,
+    }
+    if scope:
+        payload["scope"] = scope
+    body = oauth_http_json(
+        "POST",
+        endpoint,
+        headers={"Content-Type": "application/json"},
+        data=json.dumps(payload),
+    )
+    client_id = body.get("client_id")
+    if not isinstance(client_id, str) or not client_id:
+        raise OAuthError("client registration returned no client_id")
+    client_secret = body.get("client_secret")
+    if not isinstance(client_secret, str) or not client_secret:
+        client_secret = None
+    returned_method = body.get("token_endpoint_auth_method")
+    if isinstance(returned_method, str) and returned_method:
+        method = returned_method
+    return {
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "token_endpoint_auth_method": method,
+    }
+
+
+def oauth_pkce_pair():
+    verifier = secrets.token_urlsafe(64)
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return verifier, challenge
+
+
+def oauth_authorization_url(
+    metadata, client_id, redirect_uri, scope, resource, state, challenge
+):
+    endpoint = metadata.get("authorization_endpoint")
+    if not isinstance(endpoint, str) or not endpoint:
+        raise OAuthError("authorization server metadata has no endpoint")
+    params = {
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    }
+    if scope:
+        params["scope"] = scope
+    if resource:
+        params["resource"] = resource
+    separator = "&" if "?" in endpoint else "?"
+    return endpoint + separator + urllib.parse.urlencode(params)
+
+
+def parse_oauth_redirect(text):
+    text = text.strip()
+    if not text:
+        raise OAuthError("the redirect URL is empty")
+    if "?" not in text and "code=" in text:
+        text = "?" + text
+    parsed = urlsplit(text)
+    query = urllib.parse.parse_qs(parsed.query)
+    values = {key: items[-1] for key, items in query.items() if items}
+    if "error" in values:
+        description = values.get("error_description", values["error"])
+        raise OAuthError(f"authorization failed: {description}")
+    code = values.get("code")
+    if not code:
+        raise OAuthError("the redirect URL has no code parameter")
+    return code, values.get("state")
+
+
+def oauth_token_request(
+    token_endpoint, method, client_id, client_secret, form
+):
+    headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    data = dict(form)
+    data["client_id"] = client_id
+    if method == "client_secret_post" and client_secret:
+        data["client_secret"] = client_secret
+    elif method == "client_secret_basic" and client_secret:
+        raw = f"{client_id}:{client_secret}".encode()
+        token = base64.b64encode(raw).decode("ascii")
+        headers["Authorization"] = f"Basic {token}"
+    body = oauth_http_json("POST", token_endpoint, headers=headers, data=data)
+    if body.get("ok") is False:
+        error = body.get("error", "unknown error")
+        raise OAuthError(f"token endpoint error: {error}")
+    access_token = body.get("access_token")
+    if not isinstance(access_token, str) or not access_token:
+        raise OAuthError("token response has no access_token")
+    return body
+
+
+def oauth_expiry(body):
+    expires_in = body.get("expires_in")
+    if isinstance(expires_in, bool):
+        return None
+    if not isinstance(expires_in, (int, float)):
+        try:
+            expires_in = int(expires_in)
+        except (TypeError, ValueError):
+            return None
+    if expires_in <= 0:
+        return None
+    return int(time.time()) + int(expires_in)
+
+
+def store_oauth_tokens(paths, mcp_name, state, body, previous_refresh):
+    refresh_token = body.get("refresh_token")
+    if not isinstance(refresh_token, str) or not refresh_token:
+        refresh_token = previous_refresh
+    state = dict(state)
+    state["access_token"] = body["access_token"]
+    if refresh_token:
+        state["refresh_token"] = refresh_token
+    state["expires_at"] = oauth_expiry(body)
+    scope = body.get("scope")
+    if isinstance(scope, str) and scope:
+        state["scope"] = scope
+    token_type = body.get("token_type")
+    if isinstance(token_type, str) and token_type:
+        state["token_type"] = token_type
+    write_oauth_state(paths, mcp_name, state)
+    write_oauth_access_token(paths, mcp_name, body["access_token"])
+    return state
+
+
+def copy_oauth_url(paths, url):
+    copied = False
+    try:
+        result = subprocess.run(
+            [paths.clipboard],
+            input=url.encode("utf-8"),
+            capture_output=True,
+            check=False,
+        )
+        copied = result.returncode == 0
+    except OSError:
+        copied = False
+    if sys.stdout.isatty():
+        payload = base64.b64encode(url.encode("utf-8")).decode("ascii")
+        sys.stdout.write(f"\033]52;c;{payload}\a")
+        sys.stdout.flush()
+    return copied
+
+
+def open_oauth_url(url):
+    command = "open" if sys.platform == "darwin" else "xdg-open"
+    try:
+        result = subprocess.run(
+            [command, url],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        return False
+    return result.returncode == 0
+
+
+def read_pasted_url(descriptor, first=b""):
+    data = bytearray(first)
+    while True:
+        byte = os.read(descriptor, 1)
+        if not byte:
+            break
+        if byte in (b"\r", b"\n"):
+            break
+        data.extend(byte)
+    text = data.decode("utf-8", "replace")
+    return text.replace("\x1b[200~", "").replace("\x1b[201~", "").strip()
+
+
+def read_oauth_keys(paths, url):
+    print(
+        "Press c to copy the URL, o to open it, "
+        "or p to paste the redirect URL."
+    )
+    descriptor = sys.stdin.fileno()
+    previous = termios.tcgetattr(descriptor)
+    try:
+        tty.setcbreak(descriptor)
+        while True:
+            key = os.read(descriptor, 1)
+            if key in (b"c", b"C"):
+                if copy_oauth_url(paths, url):
+                    log("Copied the URL to the clipboard")
+                else:
+                    log("Warning: cannot copy the URL to the clipboard")
+            elif key in (b"o", b"O"):
+                if not open_oauth_url(url):
+                    log("Warning: cannot open a browser")
+            elif key in (b"p", b"P", b"\n", b"\r"):
+                print("Paste the redirect URL, then press Enter:")
+                pasted = read_pasted_url(descriptor)
+                print()
+                return pasted
+            elif key == b"":
+                raise OAuthError("no redirect URL was pasted")
+            elif key == b"\x04":
+                raise OAuthError("the login was cancelled")
+            else:
+                print("Paste the redirect URL, then press Enter:")
+                pasted = read_pasted_url(descriptor, key)
+                print()
+                return pasted
+    finally:
+        termios.tcsetattr(descriptor, termios.TCSADRAIN, previous)
+
+
+def prompt_oauth_redirect(paths, url):
+    print("Open this URL in a browser:")
+    print(url)
+    print()
+    if sys.stdin.isatty():
+        return read_oauth_keys(paths, url)
+    print("Copy the full URL from the address bar and paste it here:")
+    try:
+        return input("> ")
+    except EOFError as error:
+        raise OAuthError("no redirect URL was pasted") from error
+
+
+def oauth_scope_from_metadata(metadata):
+    scopes = metadata.get("scopes_supported")
+    if not isinstance(scopes, list):
+        return None
+    values = [item for item in scopes if isinstance(item, str) and item]
+    if not values:
+        return None
+    return " ".join(values)
+
+
+def oauth_add_offline_access(scope, metadata):
+    if not scope:
+        return scope
+    if "offline_access" in scope.split():
+        return scope
+    scopes = metadata.get("scopes_supported")
+    if isinstance(scopes, list) and "offline_access" in scopes:
+        return f"{scope} offline_access"
+    return scope
+
+
+def oauth_login(paths, mcp_name, mcp, oauth):
+    mcp_url = require_text(mcp.get("url"), f"opencode.mcps.{mcp_name}.url")
+    validate_mcp_url(mcp_url)
+    challenge_url, challenge_scope = oauth_challenge(mcp_url)
+    resource_metadata = discover_protected_resource(mcp_url, challenge_url)
+    servers = resource_metadata.get("authorization_servers")
+    if (
+        not isinstance(servers, list)
+        or not servers
+        or not isinstance(servers[0], str)
+    ):
+        raise OAuthError(
+            "the protected resource names no authorization server"
+        )
+    issuer = servers[0]
+    metadata = discover_authorization_server(
+        issuer, oauth["auth_server_metadata_url"]
+    )
+    scope = oauth["scope"] or challenge_scope
+    if not scope:
+        scope = oauth_scope_from_metadata(resource_metadata)
+    scope = oauth_add_offline_access(scope, metadata)
+    resource = oauth["resource"]
+    if resource is None:
+        resource = resource_metadata.get("resource")
+    if not isinstance(resource, str) or not resource:
+        resource = mcp_url
+    redirect_uri = oauth["redirect_uri"]
+    client_id = oauth["client_id"]
+    client_secret = oauth["client_secret"]
+    registered_secret = None
+    registered_method = None
+    if client_id is None:
+        registered = register_oauth_client(metadata, redirect_uri, scope)
+        client_id = registered["client_id"]
+        registered_secret = registered["client_secret"]
+        registered_method = registered["token_endpoint_auth_method"]
+        if client_secret is None:
+            client_secret = registered_secret
+    method = registered_method or oauth_token_auth_method(
+        metadata, client_secret
+    )
+    verifier, challenge = oauth_pkce_pair()
+    state_token = secrets.token_urlsafe(24)
+    url = oauth_authorization_url(
+        metadata,
+        client_id,
+        redirect_uri,
+        scope,
+        resource,
+        state_token,
+        challenge,
+    )
+    pasted = prompt_oauth_redirect(paths, url)
+    code, returned_state = parse_oauth_redirect(pasted)
+    if returned_state != state_token:
+        raise OAuthError(
+            "the redirect URL has the wrong state. Start the login again"
+        )
+    token_endpoint = metadata.get("token_endpoint")
+    if not isinstance(token_endpoint, str) or not token_endpoint:
+        raise OAuthError("authorization server metadata has no token endpoint")
+    form = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": redirect_uri,
+        "code_verifier": verifier,
+    }
+    if scope:
+        form["scope"] = scope
+    if resource:
+        form["resource"] = resource
+    body = oauth_token_request(
+        token_endpoint, method, client_id, client_secret, form
+    )
+    state = {
+        "authorization_server": issuer,
+        "token_endpoint": token_endpoint,
+        "token_endpoint_auth_method": method,
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "scope": scope,
+        "resource": resource,
+        "redirect_uri": redirect_uri,
+    }
+    return store_oauth_tokens(
+        paths, mcp_name, state, body, body.get("refresh_token")
+    )
+
+
+def oauth_refresh_state(paths, mcp_name, state, client_secret=None):
+    token_endpoint = state.get("token_endpoint")
+    client_id = state.get("client_id")
+    refresh_token = state.get("refresh_token")
+    if (
+        not isinstance(token_endpoint, str)
+        or not token_endpoint
+        or not isinstance(client_id, str)
+        or not client_id
+        or not isinstance(refresh_token, str)
+        or not refresh_token
+    ):
+        raise OAuthError(
+            "the saved token state is incomplete. Run mcp-login again"
+        )
+    if client_secret is None:
+        client_secret = state.get("client_secret")
+        if not isinstance(client_secret, str):
+            client_secret = None
+    method = state.get("token_endpoint_auth_method")
+    if not isinstance(method, str) or not method:
+        method = oauth_token_auth_method({}, client_secret)
+    if method != "none" and client_secret is None:
+        raise OAuthError(
+            "the saved token needs a client secret. Run mcp-login again"
+        )
+    form = {
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+    }
+    scope = state.get("scope")
+    if isinstance(scope, str) and scope:
+        form["scope"] = scope
+    resource = state.get("resource")
+    if isinstance(resource, str) and resource:
+        form["resource"] = resource
+    body = oauth_token_request(
+        token_endpoint, method, client_id, client_secret, form
+    )
+    state = dict(state)
+    state["client_secret"] = client_secret
+    return store_oauth_tokens(paths, mcp_name, state, body, refresh_token)
+
+
+def oauth_token_is_due(state):
+    expires_at = state.get("expires_at")
+    if not isinstance(expires_at, (int, float)):
+        return False
+    if isinstance(expires_at, bool):
+        return False
+    return expires_at - time.time() <= OAUTH_REFRESH_MARGIN_SECONDS
+
+
+def refresh_oauth_states(
+    paths,
+    names,
+    *,
+    required_names=frozenset(),
+    force=False,
+    client_secrets=None,
+):
+    names = sorted(set(names))
+    if not names:
+        return 0, 0
+    refreshed = 0
+    failed = 0
+    with file_lock(
+        paths.oauth_lock_file,
+        "Waiting for another OAuth token operation...",
+    ):
+        for name in names:
+            state = read_oauth_state(paths, name)
+            required = name in required_names
+            if state is None:
+                if required:
+                    die(
+                        f"MCP '{name}' has no OAuth token. Run "
+                        f"`bin/oc-gateway mcp-login {name}`"
+                    )
+                continue
+            token_path = oauth_token_path(paths, name)
+            if not os.path.exists(token_path):
+                access_token = state.get("access_token")
+                if isinstance(access_token, str) and access_token:
+                    write_oauth_access_token(paths, name, access_token)
+                elif required:
+                    die(
+                        f"MCP '{name}' has no access token. Run "
+                        f"`bin/oc-gateway mcp-login {name}`"
+                    )
+            if client_secrets is None:
+                secret = None
+            else:
+                secret = client_secrets.get(name)
+            current_secret = state.get("client_secret")
+            if isinstance(secret, str) and secret != current_secret:
+                state = dict(state)
+                state["client_secret"] = secret
+                write_oauth_state(paths, name, state)
+            if not force and not oauth_token_is_due(state):
+                continue
+            try:
+                oauth_refresh_state(paths, name, state, secret)
+                log(f"Refreshed OAuth token for MCP '{name}'")
+                refreshed += 1
+            except OAuthError as error:
+                failed += 1
+                if required:
+                    die(
+                        f"cannot refresh the OAuth token for MCP "
+                        f"'{name}': {error}. Run "
+                        f"`bin/oc-gateway mcp-login {name}`"
+                    )
+                log(
+                    f"Warning: cannot refresh the OAuth token for MCP "
+                    f"'{name}': {error}"
+                )
+    return refreshed, failed
+
+
+def refresh_oauth_tokens(
+    paths,
+    opencode,
+    *,
+    required_names=frozenset(),
+    force=False,
+    only_names=None,
+):
+    definitions = oauth_mcp_defs(opencode)
+    if not definitions:
+        return 0, 0
+    names = list(definitions)
+    if only_names is not None:
+        names = [name for name in names if name in only_names]
+    client_secrets = {
+        name: definitions[name][1]["client_secret"] for name in names
+    }
+    return refresh_oauth_states(
+        paths,
+        names,
+        required_names=required_names,
+        force=force,
+        client_secrets=client_secrets,
+    )
+
+
+def write_oauth_manifest(paths, names):
+    content = json.dumps({"mcps": sorted(names)}, sort_keys=True) + "\n"
+    write_private_file(paths.oauth_manifest_file, content)
+
+
+def read_oauth_manifest(paths):
+    try:
+        text = read_private_file(paths.oauth_manifest_file)
+    except FileNotFoundError:
+        return []
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        log(f"Warning: {paths.oauth_manifest_file} is not valid JSON")
+        return []
+    if not isinstance(payload, dict):
+        log(f"Warning: {paths.oauth_manifest_file} is not a JSON object")
+        return []
+    names = payload.get("mcps")
+    if not isinstance(names, list):
+        log(f"Warning: {paths.oauth_manifest_file} names no MCP list")
+        return []
+    result = []
+    for name in names:
+        if isinstance(name, str) and MCP_NAME_PATTERN.fullmatch(name):
+            result.append(name)
+    return result
+
+
+def acquire_oauth_watch_lock(paths):
+    try:
+        descriptor = os.open(
+            paths.oauth_watch_lock_file,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+            0o600,
+        )
+    except OSError as error:
+        die(f"cannot open {paths.oauth_watch_lock_file}: {error}")
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            die(f"{paths.oauth_watch_lock_file} is not a regular file")
+        if info.st_uid != os.getuid():
+            die(f"{paths.oauth_watch_lock_file} is owned by another user")
+        os.fchmod(descriptor, 0o600)
+    except OSError as error:
+        os.close(descriptor)
+        die(f"cannot use {paths.oauth_watch_lock_file}: {error}")
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(descriptor)
+        return None
+    return descriptor
+
+
+def oauth_refresher_dockerfile_path(paths):
+    return os.path.join(
+        paths.dotfiles_dir,
+        "references",
+        "ai_containers",
+        OAUTH_REFRESHER_DOCKERFILE_NAME,
+    )
+
+
+def ensure_oauth_refresher_image(paths):
+    dockerfile_path = oauth_refresher_dockerfile_path(paths)
+    try:
+        with open(dockerfile_path, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()
+    except OSError as error:
+        die(f"cannot read {dockerfile_path}: {error}")
+    image = f"{OAUTH_REFRESHER_IMAGE_NAME}:local"
+    if oauth_refresher_image_matches(image, digest):
+        return image
+    log(f"Building {image} from {dockerfile_path}...")
+    result = subprocess.run(
+        [
+            "docker",
+            "build",
+            "--label",
+            f"{OAUTH_REFRESHER_IMAGE_LABEL}={digest}",
+            "--tag",
+            image,
+            "--file",
+            dockerfile_path,
+            os.path.dirname(dockerfile_path),
+        ],
+        stdout=sys.stderr,
+        check=False,
+    )
+    if result.returncode != 0:
+        die(f"cannot build {image}")
+    if not oauth_refresher_image_matches(image, digest):
+        die(f"{image} does not hold the expected label")
+    return image
+
+
+def oauth_refresher_image_matches(image, digest):
+    result = subprocess.run(
+        [
+            "docker",
+            "image",
+            "inspect",
+            image,
+            "--format",
+            f'{{{{index .Config.Labels "{OAUTH_REFRESHER_IMAGE_LABEL}"}}}}',
+        ],
+        capture_output=True,
+        check=False,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0:
+        return False
+    return result.stdout.strip() == digest
+
+
+def oauth_refresher_image_id(image):
+    # Returns the ID of `image`, or an empty string when the image does not
+    # exist. The caller runs after `ensure_oauth_refresher_image`, so a miss
+    # means that the image went away.
+    result = subprocess.run(
+        ["docker", "image", "inspect", image, "--format", "{{.Id}}"],
+        capture_output=True,
+        check=False,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
+
+
+def oauth_refresher_script_digest():
+    # Returns the SHA-256 hash of this script. The refresher mounts the
+    # script, and a running process keeps the copy that it started with, so
+    # the hash records the content that the container runs.
+    path = os.path.realpath(__file__)
+    try:
+        with open(path, "rb") as handle:
+            return hashlib.sha256(handle.read()).hexdigest()
+    except OSError as error:
+        die(f"cannot read {path}: {error}")
+
+
+def oauth_refresher_is_current(paths, image, script_digest):
+    # Whether the running refresher uses `image` and runs `script_digest`.
+    # The container records both at start. A container that an earlier
+    # version started holds no script label, so the first launch after an
+    # upgrade recreates it.
+    result = subprocess.run(
+        [
+            "docker",
+            "inspect",
+            paths.refresher_container_name,
+            "--format",
+            (
+                "{{.State.Running}}\t"
+                '{{index .Config.Labels "'
+                f"{OAUTH_REFRESHER_SCRIPT_LABEL}"
+                '"}}\t{{.Image}}'
+            ),
+        ],
+        capture_output=True,
+        check=False,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0:
+        return False
+    fields = result.stdout.rstrip("\n").split("\t")
+    if len(fields) != 3:
+        return False
+    running, container_script_digest, image_id = fields
+    if running != "true":
+        return False
+    if container_script_digest != script_digest:
+        return False
+    return image_id == oauth_refresher_image_id(image)
+
+
+def start_oauth_refresher(paths, opencode):
+    names = sorted(oauth_mcp_defs(opencode))
+    write_oauth_manifest(paths, names)
+    if not names:
+        stop_oauth_refresher(paths)
+        return
+    image = ensure_oauth_refresher_image(paths)
+    script_digest = oauth_refresher_script_digest()
+    if oauth_refresher_is_current(paths, image, script_digest):
+        log(f"Reusing {paths.refresher_container_name}...")
+        return
+    stop_oauth_refresher(paths)
+    log(f"Starting {paths.refresher_container_name}...")
+    command = [
+        "docker",
+        "run",
+        "--detach",
+        "--name",
+        paths.refresher_container_name,
+        "--label",
+        f"{OAUTH_REFRESHER_SCRIPT_LABEL}={script_digest}",
+        "--init",
+        "--restart",
+        "no",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--user",
+        f"{os.getuid()}:{os.getgid()}",
+        "--pids-limit",
+        OAUTH_REFRESHER_PIDS_LIMIT,
+        "--memory",
+        OAUTH_REFRESHER_MEMORY_LIMIT,
+        "--memory-swap",
+        OAUTH_REFRESHER_MEMORY_LIMIT,
+        "--tmpfs",
+        "/tmp:rw,nosuid,nodev,size=16m",
+        "--network",
+        "bridge",
+        "--env",
+        f"OC_GATEWAY_USERNAME={paths.username}",
+        "--env",
+        "OC_GATEWAY_OAUTH_DIR=/oauth",
+        "--env",
+        "OC_GATEWAY_MCP_SECRETS_DIR=/mcps",
+        "--env",
+        "PYTHONUNBUFFERED=1",
+        "--volume",
+        f"{paths.oauth_dir}:/oauth",
+        "--volume",
+        f"{paths.mcp_secrets_dir}:/mcps",
+        "--volume",
+        f"{os.path.realpath(__file__)}:/usr/local/bin/oc-gateway:ro",
+        image,
+        "mcp-watch",
+    ]
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        check=False,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or "no error message from docker"
+        die(f"cannot start the OAuth refresher: {detail}")
+    wait_refresher_running(paths)
+
+
+def stop_oauth_refresher(paths):
+    if container_is_running(paths.refresher_container_name) is None:
+        return
+    log(f"Stopping {paths.refresher_container_name}...")
+    subprocess.run(
+        [
+            "docker",
+            "stop",
+            "--timeout",
+            "5",
+            paths.refresher_container_name,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    subprocess.run(
+        ["docker", "rm", "-f", paths.refresher_container_name],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def wait_refresher_running(paths):
+    deadline = time.monotonic() + OAUTH_REFRESHER_START_TIMEOUT_SECONDS
+    name = paths.refresher_container_name
+    while time.monotonic() < deadline:
+        running = container_is_running(name)
+        if running is True:
+            return
+        if running is False:
+            show_logs(name, 40)
+            die("the OAuth refresher stopped before it started")
+        time.sleep(0.1)
+    show_logs(name, 40)
+    die("the OAuth refresher did not start")
+
+
+def command_mcp_watch(arguments):
+    require_no_arguments(arguments, "mcp-watch")
+    paths = Paths()
+    ensure_private_dir(paths.oauth_dir)
+    ensure_private_dir(paths.mcp_secrets_dir)
+    descriptor = acquire_oauth_watch_lock(paths)
+    if descriptor is None:
+        log("Another OAuth refresher is running")
+        return 0
+    try:
+        log(
+            f"Refreshing OAuth tokens every "
+            f"{OAUTH_WATCH_INTERVAL_SECONDS} seconds"
+        )
+        last_names = None
+        while True:
+            try:
+                names = read_oauth_manifest(paths)
+                if names != last_names:
+                    listed = ", ".join(names) if names else "none"
+                    log(f"OAuth MCPs: {listed}")
+                    last_names = names
+                if names:
+                    refresh_oauth_states(paths, names)
+            except SystemExit:
+                pass
+            time.sleep(OAUTH_WATCH_INTERVAL_SECONDS)
+    finally:
+        os.close(descriptor)
+
+
+def parse_mcp_name(arguments, command):
+    if len(arguments) != 1 or not arguments[0]:
+        die(f"`{command}` requires one MCP name")
+    name = arguments[0]
+    if not MCP_NAME_PATTERN.fullmatch(name):
+        die(f"Invalid MCP name '{name}'")
+    return name
+
+
+def parse_optional_mcp_name(arguments, command):
+    if not arguments:
+        return None
+    if len(arguments) != 1 or not arguments[0]:
+        die(f"`{command}` takes at most one MCP name")
+    name = arguments[0]
+    if not MCP_NAME_PATTERN.fullmatch(name):
+        die(f"Invalid MCP name '{name}'")
+    return name
+
+
+def command_mcp_login(arguments):
+    name = parse_mcp_name(arguments, "mcp-login")
+    paths = Paths()
+    prepare_state(paths)
+    opencode = load_opencode(paths)
+    mcps = optional_object(opencode.get("mcps"), "opencode.mcps")
+    mcp = mcps.get(name)
+    if mcp is None:
+        die(f"`opencode.mcps.{name}` does not exist")
+    mcp = require_object(mcp, f"opencode.mcps.{name}")
+    oauth = mcp_oauth_config(name, mcp)
+    if oauth is None:
+        die(f"`opencode.mcps.{name}` has no `oauth` object")
+    with file_lock(
+        paths.oauth_lock_file,
+        "Waiting for another OAuth token operation...",
+    ):
+        try:
+            state = oauth_login(paths, name, mcp, oauth)
+        except OAuthError as error:
+            die(f"OAuth login for MCP '{name}' failed: {error}")
+    expiry = state.get("expires_at")
+    if isinstance(expiry, (int, float)) and not isinstance(expiry, bool):
+        moment = datetime.datetime.fromtimestamp(expiry)
+        log(
+            f"OAuth login for MCP '{name}' succeeded. "
+            f"Access token expires at {moment.isoformat()}"
+        )
+    else:
+        log(f"OAuth login for MCP '{name}' succeeded")
+    log(f"Token file: {oauth_token_path(paths, name)}")
+    return 0
+
+
+def command_mcp_refresh(arguments):
+    name = parse_optional_mcp_name(arguments, "mcp-refresh")
+    paths = Paths()
+    prepare_state(paths)
+    opencode = load_opencode(paths)
+    definitions = oauth_mcp_defs(opencode)
+    if name is not None and name not in definitions:
+        die(f"`opencode.mcps.{name}` has no `oauth` object")
+    _, failed = refresh_oauth_tokens(
+        paths,
+        opencode,
+        force=True,
+        only_names={name} if name is not None else None,
+    )
+    return 1 if failed else 0
+
+
+def ensure_private_dir(path):
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+    except OSError as error:
+        die(f"cannot create {path}: {error}")
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        die(f"cannot read {path}: {error}")
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        die(f"{path} is not a directory")
+    if info.st_uid != os.getuid():
+        die(f"{path} is owned by another user")
+    try:
+        os.chmod(path, 0o700)
+    except OSError as error:
+        die(f"cannot set the mode of {path}: {error}")
+
+
+def prepare_state(paths):
+    ensure_private_dir(os.path.dirname(paths.state_dir))
+    ensure_private_dir(paths.state_dir)
+    ensure_private_dir(paths.secrets_dir)
+    ensure_private_dir(paths.provider_secrets_dir)
+    ensure_private_dir(paths.mcp_secrets_dir)
+    ensure_private_dir(paths.keys_dir)
+    ensure_private_dir(paths.backups_dir)
+    ensure_private_dir(paths.oauth_dir)
+    if not os.path.exists(paths.htpasswd_file):
+        write_private_file(paths.htpasswd_file, "")
+    else:
+        try:
+            info = os.lstat(paths.htpasswd_file)
+        except OSError as error:
+            die(f"cannot read {paths.htpasswd_file}: {error}")
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            die(f"{paths.htpasswd_file} is not a regular file")
+        try:
+            os.chmod(paths.htpasswd_file, 0o600)
+        except OSError as error:
+            die(f"cannot set the mode of {paths.htpasswd_file}: {error}")
+
+
+def write_private_file(path, text):
+    directory = os.path.dirname(path)
+    ensure_private_dir(directory)
+    try:
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=".oc-gateway-", dir=directory
+        )
+    except OSError as error:
+        die(f"cannot write {path}: {error}")
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(temporary, path)
+    except OSError as error:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        die(f"cannot write {path}: {error}")
+    try:
+        os.chmod(path, 0o600)
+    except OSError as error:
+        die(f"cannot set the mode of {path}: {error}")
+
+
+def read_private_file(path):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise
+    except OSError as error:
+        die(f"cannot open {path}: {error}")
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            die(f"{path} is not a regular file")
+        if info.st_uid != os.getuid():
+            die(f"{path} is owned by another user")
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            die(f"{path} has group or other access")
+        with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+            return handle.read()
+    except OSError as error:
+        die(f"cannot read {path}: {error}")
+
+
+def read_or_create_key(path):
+    try:
+        key = read_private_file(path).strip()
+    except FileNotFoundError:
+        key = ""
+    if not key:
+        key = "agw_sk_" + secrets.token_urlsafe(32)
+        write_private_file(path, key + "\n")
+    return key
+
+
+def build_htpasswd(user, password):
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        die("cannot find `openssl`. Install it to write the admin UI password")
+    salt = hashlib.sha256(
+        (user + "\0" + password).encode("utf-8")
+    ).hexdigest()[:8]
+    result = subprocess.run(
+        [openssl, "passwd", "-apr1", "-salt", salt, "-stdin"],
+        input=password + "\n",
+        capture_output=True,
+        check=False,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or "no error message from openssl"
+        die(f"cannot write the admin UI password: {detail}")
+    return f"{user}:{result.stdout.strip()}\n"
+
+
+@contextlib.contextmanager
+def file_lock(lock_path, message):
+    try:
+        descriptor = os.open(
+            lock_path,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+            0o600,
+        )
+    except OSError as error:
+        die(f"cannot open {lock_path}: {error}")
+    try:
+        os.fchmod(descriptor, 0o600)
+    except OSError as error:
+        die(f"cannot set the mode of {lock_path}: {error}")
+    with os.fdopen(descriptor, "a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log(message)
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            except OSError as error:
+                die(f"cannot lock {lock_path}: {error}")
+        yield
+
+
+# -----------------------------------------------------------------------------
+# Docker.
+# -----------------------------------------------------------------------------
+
+
+class ContainerState:
+    def __init__(self, running, config_hash, image, image_id, address):
+        self.running = running
+        self.config_hash = config_hash
+        self.image = image
+        self.image_id = image_id
+        self.address = address
+
+
+def container_state(paths):
+    result = subprocess.run(
+        [
+            "docker",
+            "inspect",
+            paths.container_name,
+            "--format",
+            (
+                "{{.State.Running}}\t"
+                f'{{{{index .Config.Labels "{CONFIG_HASH_LABEL}"}}}}\t'
+                "{{.Config.Image}}\t"
+                "{{.Image}}\t"
+                "{{range .NetworkSettings.Networks}}"
+                "{{.IPAddress}}{{end}}"
+            ),
+        ],
+        capture_output=True,
+        check=False,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0:
+        return None
+    fields = result.stdout.rstrip("\n").split("\t")
+    while len(fields) < 5:
+        fields.append("")
+    return ContainerState(
+        running=fields[0] == "true",
+        config_hash=fields[1],
+        image=fields[2],
+        image_id=fields[3],
+        address=fields[4],
+    )
+
+
+def container_is_running(container_name):
+    result = subprocess.run(
+        [
+            "docker",
+            "inspect",
+            container_name,
+            "--format",
+            "{{.State.Running}}",
+        ],
+        capture_output=True,
+        check=False,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() == "true"
+
+
+def gateway_image_name(version):
+    tag = version or AGENTGATEWAY_LATEST_TAG
+    return f"{AGENTGATEWAY_IMAGE_NAME}:{tag}"
+
+
+def version_cache_path(paths):
+    return os.path.join(paths.state_dir, AGENTGATEWAY_VERSION_CACHE_NAME)
+
+
+def resolve_agentgateway_version(paths):
+    today = datetime.date.today()
+    cache_path = version_cache_path(paths)
+    checked, version = read_agentgateway_version_cache(cache_path, today)
+    if checked:
+        return version
+    log("Reading the latest agentgateway release...")
+    version = fetch_latest_agentgateway_version()
+    write_agentgateway_version_cache(cache_path, today, version)
+    return version
+
+
+def fetch_latest_agentgateway_version():
+    request = urllib.request.Request(
+        AGENTGATEWAY_RELEASE_URL,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "oc-gateway",
+        },
+    )
+    try:
+        with urllib.request.urlopen(
+            request,
+            timeout=AGENTGATEWAY_RELEASE_TIMEOUT_SECONDS,
+        ) as response:
+            release = json.load(response)
+    except (OSError, ValueError) as error:
+        log(f"Warning: cannot read the latest agentgateway release: {error}")
+        return None
+    if not isinstance(release, dict):
+        log("Warning: the latest agentgateway release is not an object")
+        return None
+    tag = release.get("tag_name")
+    if not isinstance(tag, str) or not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+        log("Warning: the latest agentgateway release names no stable version")
+        return None
+    return tag
+
+
+def read_agentgateway_version_cache(cache_path, today):
+    try:
+        with open(cache_path, encoding="utf-8") as handle:
+            cache = json.load(handle)
+    except FileNotFoundError:
+        return False, None
+    except (OSError, ValueError) as error:
+        log(f"Warning: cannot read {cache_path}: {error}")
+        return False, None
+    if not isinstance(cache, dict):
+        return False, None
+    if cache.get("date") != f"{today:%Y-%m-%d}":
+        return False, None
+    version = cache.get("version")
+    if version is None:
+        return True, None
+    if not isinstance(version, str) or not re.fullmatch(
+        r"v\d+\.\d+\.\d+", version
+    ):
+        return False, None
+    return True, version
+
+
+def read_cached_agentgateway_version(paths):
+    try:
+        with open(version_cache_path(paths), encoding="utf-8") as handle:
+            cache = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cache, dict):
+        return None
+    version = cache.get("version")
+    if not isinstance(version, str) or not re.fullmatch(
+        r"v\d+\.\d+\.\d+", version
+    ):
+        return None
+    return version
+
+
+def write_agentgateway_version_cache(cache_path, today, version):
+    content = json.dumps({"date": f"{today:%Y-%m-%d}", "version": version})
+    directory = os.path.dirname(cache_path)
+    try:
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=".agentgateway-version-", dir=directory
+        )
+    except OSError as error:
+        log(f"Warning: cannot write {cache_path}: {error}")
+        return
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(content + "\n")
+        os.replace(temporary, cache_path)
+    except OSError as error:
+        log(f"Warning: cannot write {cache_path}: {error}")
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+
+
+def models_dev_tags(paths, canonical):
+    if canonical is None:
+        return []
+    provider, model = canonical
+    data = models_dev_provider(paths, provider)
+    if data is None:
+        return []
+    models = data.get("models")
+    if not isinstance(models, dict):
+        return []
+    entry = models.get(model)
+    if not isinstance(entry, dict):
+        log(
+            f"Warning: models.dev has no model '{model}' under "
+            f"provider '{provider}'"
+        )
+        return []
+    return models_dev_thinking_tags(entry)
+
+
+def models_dev_provider(paths, provider):
+    cache_dir = os.path.join(paths.state_dir, MODELS_DEV_CACHE_DIR_NAME)
+    if not ensure_catalog_cache_dir(cache_dir):
+        return None
+    cache_path = os.path.join(cache_dir, provider + ".json")
+    today = f"{datetime.date.today():%Y-%m-%d}"
+    checked, data = read_models_dev_cache(cache_path, today)
+    if checked:
+        return data
+    fetched = fetch_models_dev_provider(provider)
+    if fetched is not None:
+        data = fetched
+    write_models_dev_cache(cache_path, today, data)
+    return data
+
+
+def ensure_catalog_cache_dir(path):
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        info = os.lstat(path)
+    except OSError as error:
+        log(f"Warning: cannot create {path}: {error}")
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        log(f"Warning: {path} is not a directory")
+        return False
+    if info.st_uid != os.getuid():
+        log(f"Warning: {path} is owned by another user")
+        return False
+    try:
+        os.chmod(path, 0o700)
+    except OSError as error:
+        log(f"Warning: cannot secure {path}: {error}")
+        return False
+    return True
+
+
+def read_models_dev_cache(cache_path, today):
+    try:
+        with open(cache_path, encoding="utf-8") as handle:
+            cache = json.load(handle)
+    except FileNotFoundError:
+        return False, None
+    except (OSError, ValueError) as error:
+        log(f"Warning: cannot read {cache_path}: {error}")
+        return False, None
+    if not isinstance(cache, dict):
+        return False, None
+    data = cache.get("data")
+    if not isinstance(data, dict):
+        data = None
+    return cache.get("date") == today, data
+
+
+def fetch_models_dev_provider(provider):
+    url = MODELS_DEV_PROVIDER_URL.format(
+        urllib.parse.quote(provider, safe="")
+    )
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "oc-gateway"},
+    )
+    try:
+        with urllib.request.urlopen(
+            request, timeout=MODELS_DEV_TIMEOUT_SECONDS
+        ) as response:
+            return json.load(response)
+    except (OSError, ValueError) as error:
+        log(
+            f"Warning: cannot read models.dev provider "
+            f"'{provider}': {error}"
+        )
+        return None
+
+
+def write_models_dev_cache(cache_path, today, data):
+    directory = os.path.dirname(cache_path)
+    try:
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=".models-dev-", dir=directory
+        )
+    except OSError as error:
+        log(f"Warning: cannot write {cache_path}: {error}")
+        return
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump({"date": today, "data": data}, handle)
+            handle.write("\n")
+        os.replace(temporary, cache_path)
+    except OSError as error:
+        log(f"Warning: cannot write {cache_path}: {error}")
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+
+
+def ensure_image(paths):
+    if shutil.which("docker") is None:
+        die("Docker is not installed")
+    version = resolve_agentgateway_version(paths)
+    image = gateway_image_name(version)
+    label_version = version or AGENTGATEWAY_LATEST_TAG
+    dockerfile_path = os.path.join(
+        paths.dotfiles_dir,
+        "references",
+        "ai_containers",
+        GATEWAY_DOCKERFILE_NAME,
+    )
+    try:
+        with open(dockerfile_path, "rb") as handle:
+            dockerfile_digest = hashlib.sha256(handle.read()).hexdigest()
+    except OSError as error:
+        die(f"cannot read {dockerfile_path}: {error}")
+    image_id = image_matches(image, label_version, dockerfile_digest)
+    if image_id is not None:
+        return image, image_id
+    log(f"Building {image} from {dockerfile_path}...")
+    result = subprocess.run(
+        [
+            "docker",
+            "build",
+            "--label",
+            f"{GATEWAY_IMAGE_VERSION_LABEL}={label_version}",
+            "--label",
+            f"{GATEWAY_IMAGE_DOCKERFILE_LABEL}={dockerfile_digest}",
+            "--build-arg",
+            f"AGENTGATEWAY_VERSION={version or ''}",
+            "--tag",
+            image,
+            "--file",
+            dockerfile_path,
+            os.path.dirname(dockerfile_path),
+        ],
+        stdout=sys.stderr,
+        check=False,
+    )
+    if result.returncode != 0:
+        die(f"cannot build {image}")
+    image_id = image_matches(image, label_version, dockerfile_digest)
+    if image_id is None:
+        die(f"{image} does not hold the expected labels")
+    return image, image_id
+
+
+def image_matches(image, label_version, dockerfile_digest):
+    format_string = (
+        "{{.Id}}\t"
+        f'{{{{index .Config.Labels "{GATEWAY_IMAGE_VERSION_LABEL}"}}}}\t'
+        f'{{{{index .Config.Labels "{GATEWAY_IMAGE_DOCKERFILE_LABEL}"}}}}'
+    )
+    result = subprocess.run(
+        [
+            "docker",
+            "image",
+            "inspect",
+            image,
+            "--format",
+            format_string,
+        ],
+        capture_output=True,
+        check=False,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0:
+        return None
+    fields = result.stdout.rstrip("\n").split("\t")
+    if len(fields) != 3:
+        return None
+    image_id, version, digest = fields
+    if version != label_version:
+        return None
+    if digest != dockerfile_digest:
+        return None
+    return image_id
+
+
+def stop_container(paths):
+    state = container_state(paths)
+    if state is None:
+        return
+    log(f"Stopping {paths.container_name}...")
+    subprocess.run(
+        [
+            "docker",
+            "stop",
+            "--timeout",
+            "10",
+            paths.container_name,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    subprocess.run(
+        ["docker", "rm", "-f", paths.container_name],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def start_container(paths, config_hash):
+    image, image_id = ensure_image(paths)
+    state = container_state(paths)
+    if (
+        state is not None
+        and state.running
+        and state.config_hash == config_hash
+        and state.image_id == image_id
+    ):
+        log(f"Reusing {paths.container_name}...")
+        return
+    if state is not None:
+        stop_container(paths)
+    log(f"Starting {paths.container_name}...")
+    command = [
+        "docker",
+        "run",
+        "--detach",
+        "--name",
+        paths.container_name,
+        "--init",
+        "--restart",
+        "no",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--user",
+        f"{os.getuid()}:{os.getgid()}",
+        "--pids-limit",
+        CONTAINER_PIDS_LIMIT,
+        "--memory",
+        CONTAINER_MEMORY_LIMIT,
+        "--memory-swap",
+        CONTAINER_MEMORY_LIMIT,
+        "--tmpfs",
+        "/tmp:rw,nosuid,nodev,size=64m",
+        "--tmpfs",
+        "/run:rw,nosuid,nodev,size=16m",
+        "--network",
+        "bridge",
+        "--publish",
+        f"127.0.0.1:{GATEWAY_UI_PORT}:{GATEWAY_UI_PORT}",
+        "--label",
+        f"{CONFIG_HASH_LABEL}={config_hash}",
+        "--volume",
+        f"{paths.state_dir}:/state",
+        "--volume",
+        f"{paths.config_file}:/config/config.yaml:ro",
+        "--volume",
+        f"{paths.secrets_dir}:/run/oc-secrets:ro",
+        "--volume",
+        (f"{paths.htpasswd_file}:/run/oc-gateway/htpasswd:ro"),
+        image,
+        "-f",
+        "/config/config.yaml",
+    ]
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        check=False,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or "no error message from docker"
+        die(f"cannot start the gateway: {detail}")
+
+
+def wait_ready(paths):
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        state = container_state(paths)
+        if state is None or not state.running:
+            show_logs(paths.container_name, 40)
+            die("the gateway stopped before it became ready")
+        if can_connect("127.0.0.1", GATEWAY_UI_PORT):
+            if not state.address:
+                die("the gateway is ready but has no bridge address")
+            return state.address
+        time.sleep(0.5)
+    show_logs(paths.container_name, 40)
+    die("the gateway did not become ready")
+
+
+def can_connect(address, port):
+    try:
+        with socket.create_connection((address, port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def gateway_address(paths):
+    state = container_state(paths)
+    if state is None or not state.running:
+        die("the gateway is not running")
+    if not state.address:
+        die("the gateway has no bridge address")
+    return state.address
+
+
+def show_logs(container_name, lines):
+    subprocess.run(
+        [
+            "docker",
+            "logs",
+            "--tail",
+            str(lines),
+            container_name,
+        ],
+        stdout=sys.stderr,
+        stderr=sys.stderr,
+        check=False,
+    )
+
+
+# -----------------------------------------------------------------------------
+# Commands.
+# -----------------------------------------------------------------------------
+
+
+def command_init(arguments):
+    require_no_arguments(arguments, "init")
+    paths = Paths()
+    prepare_state(paths)
+    log(f"Gateway state: {paths.state_dir}")
+    return 0
+
+
+def command_start(arguments):
+    requested_profile = parse_profile(arguments)
+    paths = Paths()
+    prepare_state(paths)
+    with file_lock(
+        paths.lock_file,
+        "Waiting for another launch that starts the gateway...",
+    ):
+        opencode = load_opencode(paths)
+        profiles = profile_names(opencode)
+        profile = requested_profile or default_profile_name(profiles)
+        if profile not in profiles:
+            die(f"profile '{profile}' is not in `opencode.profiles`")
+        build, secrets = build_gateway(paths, opencode)
+        refresh_oauth_tokens(paths, opencode, required_names=build.used_mcps)
+        write_gateway_files(paths, opencode, build, secrets)
+        start_oauth_refresher(paths, opencode)
+        start_container(paths, build.hash_value)
+        address = wait_ready(paths)
+        if requested_profile is None:
+            log(f"Gateway address: {address}")
+            return 0
+        plan = build.plans[profile]
+        plan["ip"] = address
+        plan["key_file"] = os.path.join(paths.keys_dir, profile)
+        print(json.dumps(plan))
+    return 0
+
+
+def command_reload(arguments):
+    require_no_arguments(arguments, "reload")
+    paths = Paths()
+    prepare_state(paths)
+    with file_lock(
+        paths.lock_file,
+        "Waiting for another launch that reloads the gateway...",
+    ):
+        opencode = load_opencode(paths)
+        build, secrets = build_gateway(paths, opencode)
+        refresh_oauth_tokens(paths, opencode, required_names=build.used_mcps)
+        write_gateway_files(paths, opencode, build, secrets)
+        ensure_image(paths)
+        stop_oauth_refresher(paths)
+        stop_container(paths)
+        start_oauth_refresher(paths, opencode)
+        start_container(paths, build.hash_value)
+        address = wait_ready(paths)
+        log(f"Gateway address: {address}")
+    return 0
+
+
+def command_stop(arguments):
+    require_no_arguments(arguments, "stop")
+    paths = Paths()
+    stop_container(paths)
+    stop_oauth_refresher(paths)
+    log("Gateway stopped")
+    return 0
+
+
+def command_status(arguments):
+    require_no_arguments(arguments, "status")
+    paths = Paths()
+    state = container_state(paths)
+    refresher = container_is_running(paths.refresher_container_name)
+    if state is None:
+        print("State: missing")
+        print(f"Container: {paths.container_name}")
+        print(f"OAuth refresher: {container_label(refresher)}")
+        print(f"Refresher container: {paths.refresher_container_name}")
+        image = gateway_image_name(read_cached_agentgateway_version(paths))
+        print(f"Image: {image}")
+        return 0
+    print(f"State: {'running' if state.running else 'stopped'}")
+    print(f"Container: {paths.container_name}")
+    print(f"Bridge: {state.address or 'none'}")
+    health = "failed"
+    if state.running and state.address:
+        health = (
+            "ok" if can_connect("127.0.0.1", GATEWAY_UI_PORT) else "failed"
+        )
+    print(f"Health: {health}")
+    print(f"OAuth refresher: {container_label(refresher)}")
+    print(f"Refresher container: {paths.refresher_container_name}")
+    print(f"Config hash: {state.config_hash or 'none'}")
+    try:
+        size = os.path.getsize(paths.database_file)
+    except OSError:
+        size = 0
+    print(f"Database: {size} bytes")
+    print(f"Image: {state.image or 'none'}")
+    print(f"UI: {GATEWAY_UI_URL}")
+    return 0
+
+
+def container_label(running):
+    if running is None:
+        return "missing"
+    return "running" if running else "stopped"
+
+
+def command_logs(arguments):
+    paths = Paths()
+    container_name = paths.container_name
+    for argument in arguments:
+        if argument == "--oauth":
+            container_name = paths.refresher_container_name
+            continue
+        die(f"Unknown argument '{argument}'")
+    show_logs(container_name, 200)
+    return 0
+
+
+def command_ui(arguments):
+    require_no_arguments(arguments, "ui")
+    print(GATEWAY_UI_URL)
+    return 0
+
+
+def command_prune(arguments):
+    days = parse_days(arguments)
+    paths = Paths()
+    if not os.path.exists(paths.database_file):
+        die(f"{paths.database_file} does not exist")
+    sqlite3 = shutil.which("sqlite3")
+    if sqlite3 is None:
+        die("cannot find `sqlite3`. Install it to prune the request log")
+    if days == 0:
+        deletion = (
+            "DELETE FROM request_log_payloads;\nDELETE FROM request_logs;\n"
+        )
+    else:
+        deletion = (
+            "DELETE FROM request_logs WHERE julianday(completed_at) < "
+            f"julianday('now', '-{days} days');\n"
+        )
+    script = (
+        "PRAGMA foreign_keys = ON;\n"
+        "PRAGMA busy_timeout = 5000;\n"
+        f"{deletion}"
+        "VACUUM;\n"
+    )
+    result = subprocess.run(
+        [sqlite3, paths.database_file],
+        input=script,
+        capture_output=True,
+        check=False,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or "no error message from sqlite3"
+        die(f"cannot prune the request log: {detail}")
+    if days == 0:
+        log("Deleted all request logs")
+    else:
+        log(f"Pruned request logs older than {days} days")
+    return 0
+
+
+def command_backup(arguments):
+    require_no_arguments(arguments, "backup")
+    paths = Paths()
+    prepare_state(paths)
+    if not os.path.exists(paths.database_file):
+        die(f"{paths.database_file} does not exist")
+    sqlite3 = shutil.which("sqlite3")
+    if sqlite3 is None:
+        die("cannot find `sqlite3`. Install it to back up the request log")
+    stamp = datetime.date.today().strftime("%Y%m%d")
+    database_copy = os.path.join(paths.backups_dir, f"agentgateway-{stamp}.db")
+    script = f".backup '{sql_quote(database_copy)}'\n"
+    result = subprocess.run(
+        [sqlite3, paths.database_file],
+        input=script,
+        capture_output=True,
+        check=False,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or "no error message from sqlite3"
+        die(f"cannot back up the request log: {detail}")
+    try:
+        os.chmod(database_copy, 0o600)
+    except OSError as error:
+        die(f"cannot set the mode of {database_copy}: {error}")
+    write_private_file(
+        os.path.join(paths.backups_dir, f"gateway-{stamp}.yaml"),
+        read_private_file(paths.config_file),
+    )
+    write_private_file(
+        os.path.join(paths.backups_dir, f"htpasswd-{stamp}"),
+        read_private_file(paths.htpasswd_file),
+    )
+    print(database_copy)
+    return 0
+
+
+def sql_quote(text):
+    return text.replace("'", "''")
+
+
+# -----------------------------------------------------------------------------
+# Command helpers.
+# -----------------------------------------------------------------------------
+
+
+def write_gateway_files(paths, opencode, build, secrets):
+    for path, value in secrets.items():
+        write_private_file(path, value + "\n")
+    config_text = json.dumps(build.config, indent=2, sort_keys=True) + "\n"
+    write_private_file(paths.config_file, config_text)
+    gateway = require_object(opencode.get("gateway"), "opencode.gateway")
+    write_private_file(
+        paths.htpasswd_file,
+        build_htpasswd(
+            require_text(
+                gateway.get("ui_user"),
+                "opencode.gateway.ui_user",
+            ),
+            require_text(
+                gateway.get("ui_password"),
+                "opencode.gateway.ui_password",
+            ),
+        ),
+    )
+
+
+def parse_profile(arguments):
+    profile = None
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "--profile":
+            index += 1
+            if index >= len(arguments) or not arguments[index]:
+                die("--profile requires a name")
+            profile = arguments[index]
+            index += 1
+            continue
+        if argument.startswith("--profile="):
+            profile = argument.split("=", 1)[1]
+            if not profile:
+                die("--profile requires a name")
+            index += 1
+            continue
+        die(f"Unknown argument '{argument}'")
+    if profile is not None and not PROFILE_NAME_PATTERN.fullmatch(profile):
+        die(f"Invalid profile name '{profile}'")
+    return profile
+
+
+def parse_days(arguments):
+    days = None
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "--days":
+            index += 1
+            if index >= len(arguments):
+                die("--days requires a number")
+            days = arguments[index]
+            index += 1
+            continue
+        if argument.startswith("--days="):
+            days = argument.split("=", 1)[1]
+            index += 1
+            continue
+        die(f"Unknown argument '{argument}'")
+    if days is None:
+        die("`prune` requires --days <number>")
+    try:
+        value = int(days)
+    except ValueError:
+        die("--days must be a whole number")
+    if value < 0:
+        die("--days must be at least 0")
+    return value
+
+
+def require_no_arguments(arguments, command):
+    if arguments:
+        die(f"`{command}` takes no arguments")
+
+
+def log(message):
+    print(message, file=sys.stderr)
+
+
+def die(message):
+    log(f"Error: {message}")
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

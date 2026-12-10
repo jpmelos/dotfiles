@@ -1,0 +1,30 @@
+FROM debian:trixie-slim
+
+# The container runs with the host user ID and a read-only root. The tmpfs at
+# /tmp is the only writable home for the process.
+ENV HOME=/tmp
+
+# The install script downloads the release binary over HTTPS, verifies its
+# checksum, and installs it into /usr/local/bin.
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        jq \
+        openssl \
+        tar \
+        && \
+    rm -rf /var/lib/apt/lists/*
+
+ARG AGENTGATEWAY_VERSION=
+RUN if [ -n "${AGENTGATEWAY_VERSION}" ]; then \
+        curl -sL https://agentgateway.dev/install | \
+            bash -s -- --version "${AGENTGATEWAY_VERSION}" --no-sudo; \
+    else \
+        curl -sL https://agentgateway.dev/install | \
+            bash -s -- --no-sudo; \
+    fi && \
+    agentgateway --version
+
+ENTRYPOINT ["/usr/local/bin/agentgateway"]

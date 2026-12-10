@@ -1,0 +1,21 @@
+FROM debian:trixie-slim
+
+# The refresher writes nothing outside the mounted OAuth state and MCP secret
+# directories. The tmpfs at /tmp is the only writable home for the process.
+ENV HOME=/tmp
+ENV PYTHONUNBUFFERED=1
+
+# The script uses only the Python standard library. `python3` includes the
+# `ssl` module that the token endpoints need, and `ca-certificates` gives it
+# the trust store.
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        ca-certificates \
+        python3 \
+        && \
+    rm -rf /var/lib/apt/lists/*
+
+# `bin/oc-gateway` is mounted at this path, so a change to the script needs no
+# rebuild. The command from `docker run`, `mcp-watch`, follows the entrypoint.
+ENTRYPOINT ["python3", "/usr/local/bin/oc-gateway"]
