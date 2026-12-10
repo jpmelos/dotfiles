@@ -340,10 +340,11 @@
 # /   container. The `learn` skill writes to the origin, so it works only from
 # /   the dotfiles project.
 # /
-# /   The container is limited to a number of processes and an amount of
-# /   memory, so a runaway subprocess or a browser cannot take the host
-# /   down. The limits are the `CONTAINER_PIDS_LIMIT` and
-# /   `CONTAINER_MEMORY_LIMIT` constants in this script.
+# /   The container is limited to a number of processes, an amount of memory,
+# /   a number of CPUs, a number of open files, and a number of processes per
+# /   user. It writes no core dump, its shutdown wait and log size are
+# /   bounded, and a runaway subprocess or a browser cannot take the host
+# /   down. The limits are the `CONTAINER_*` constants in this script.
 # /
 # /   Each run gets its own copy of the origin, and the copy dies with
 # /   the container. So a change that the agent or the interface makes to
@@ -616,6 +617,24 @@ CONTAINER_PIDS_LIMIT = "4096"
 # swap. Chromium, which `agent-browser` drives, and a large build are the
 # usual consumers.
 CONTAINER_MEMORY_LIMIT = "8g"
+# How many CPUs the container can use. A fractional value is allowed.
+CONTAINER_CPU_LIMIT = "4"
+# The soft and hard limit on open file descriptors. Chromium, which
+# `agent-browser` drives, needs many.
+CONTAINER_OPEN_FILE_LIMIT = "16384:16384"
+# The soft and hard limit on processes for the container user. It matches the
+# pids limit.
+CONTAINER_NPROC_LIMIT = "4096:4096"
+# The soft and hard limit on core dumps. A core dump can fill the disk and can
+# hold a secret.
+CONTAINER_CORE_LIMIT = "0:0"
+# How long Docker waits for the container to stop before it kills it, in
+# seconds.
+CONTAINER_STOP_TIMEOUT = "10"
+# The largest Docker log file and the number of files to keep. Without these,
+# the log grows without end.
+CONTAINER_LOG_MAX_SIZE = "10m"
+CONTAINER_LOG_MAX_FILE = "3"
 # The name of the gateway script. The launcher calls it before the container
 # starts, and it prints the client configuration as JSON.
 GATEWAY_SCRIPT_NAME = "oc-gateway"
@@ -2788,16 +2807,36 @@ def container_args(run_config):
         "ALL",
         "--security-opt",
         "no-new-privileges",
-        # A runaway subprocess or a browser must not take the host down with
-        # it. See the constants for the values. Without a swap limit, Docker
-        # grants swap equal to the memory limit, so the container could hold
-        # twice the amount. The same value for both turns swap off.
+        # A runaway subprocess, a browser, or a build must not take the host
+        # down with it. See the constants for the values. Without a swap
+        # limit, Docker grants swap equal to the memory limit, so the
+        # container could hold twice the amount. The same value for both turns
+        # swap off.
         "--pids-limit",
         CONTAINER_PIDS_LIMIT,
         "--memory",
         CONTAINER_MEMORY_LIMIT,
         "--memory-swap",
         CONTAINER_MEMORY_LIMIT,
+        # The CPU, the open files, the processes per user, and the core dump
+        # are the other limits on the same kind of runaway.
+        "--cpus",
+        CONTAINER_CPU_LIMIT,
+        "--ulimit",
+        f"nofile={CONTAINER_OPEN_FILE_LIMIT}",
+        "--ulimit",
+        f"nproc={CONTAINER_NPROC_LIMIT}",
+        "--ulimit",
+        f"core={CONTAINER_CORE_LIMIT}",
+        # Bound the shutdown wait and the log size.
+        "--stop-timeout",
+        CONTAINER_STOP_TIMEOUT,
+        "--log-driver",
+        "json-file",
+        "--log-opt",
+        f"max-size={CONTAINER_LOG_MAX_SIZE}",
+        "--log-opt",
+        f"max-file={CONTAINER_LOG_MAX_FILE}",
         # Configure user.
         "--user",
         f"{os.getuid()}:{os.getgid()}",
