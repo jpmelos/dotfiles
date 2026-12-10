@@ -269,7 +269,7 @@
 # /   only its SHA-256 hash to the gateway config. It also starts or
 # /   reuses one OAuth refresher container when any MCP uses OAuth. Manage
 # /   both with `bin/oc-gateway`. See its help for `status`, `logs`,
-# /   `logs --oauth`, `reload`, `prune`, and `backup`.
+# /   `logs --oauth`, `mcp-status`, `reload`, `prune`, and `backup`.
 # /
 # /   The provider blocks and the MCP block reach the container as JSON
 # /   text in `OPENCODE_CONFIG_CONTENT`. They name

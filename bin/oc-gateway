@@ -12,6 +12,7 @@
 # /        oc-gateway start [--profile <name>]
 # /        oc-gateway mcp-login <name>
 # /        oc-gateway mcp-refresh [<name>]
+# /        oc-gateway mcp-status [--profile <name>] [<name>]
 # /        oc-gateway logs [--oauth]
 # /        oc-gateway prune --days <number>
 # / Options:
@@ -76,6 +77,17 @@
 # /   mcp-refresh [<name>]
 # /            Renew the OAuth access tokens that are near expiry. Without
 # /            a name, renew every OAuth MCP.
+# /   mcp-status [--profile <name>] [<name>]
+# /            Probe the MCP servers and print their status. Without a
+# /            name, probe every MCP of the profile. Without a profile,
+# /            probe every MCP in `opencode.mcps`. The command sends
+# /            `server/discover` first, like the gateway, then
+# /            `initialize` for a legacy server. It uses the token in
+# /            the gateway secret file, the saved OAuth token, or the
+# /            token from the configuration file. With `--profile`, it
+# /            also probes the gateway endpoint with that profile key.
+# /            The gateway does not need to run for the upstream probe.
+# /            The command exits with 1 when a server is not connected.
 # /   prune    Delete old request logs, then compact the database. With
 # /            `--days 0`, delete every request log.
 # /   backup   Copy the SQLite database and the gateway files.
@@ -106,6 +118,7 @@ import tty
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -148,6 +161,11 @@ OAUTH_DEFAULT_REDIRECT_URI = "http://localhost:19876/callback"
 OAUTH_HTTP_TIMEOUT_SECONDS = 30
 OAUTH_CHALLENGE_TIMEOUT_SECONDS = 5
 MCP_PROTOCOL_VERSION = "2025-11-25"
+MCP_MODERN_PROTOCOL_VERSION = "2026-07-28"
+MCP_DISCOVERY_REJECTION_CODES = frozenset({-32601, -32602, -32002})
+MCP_PROBE_TIMEOUT_SECONDS = 10
+MCP_PROBE_DETAIL_LIMIT = 200
+MCP_PROBE_MAX_WORKERS = 8
 OAUTH_WATCH_LOCK_NAME = "mcp-watch.lock"
 OAUTH_LOCK_NAME = "oauth.lock"
 OAUTH_MANIFEST_NAME = "active.json"
@@ -188,6 +206,7 @@ def main():
         "ui": command_ui,
         "mcp-login": command_mcp_login,
         "mcp-refresh": command_mcp_refresh,
+        "mcp-status": command_mcp_status,
         "mcp-watch": command_mcp_watch,
         "prune": command_prune,
         "backup": command_backup,
@@ -3014,6 +3033,691 @@ def command_mcp_refresh(arguments):
         only_names={name} if name is not None else None,
     )
     return 1 if failed else 0
+
+
+# -----------------------------------------------------------------------------
+# MCP status probe.
+# -----------------------------------------------------------------------------
+
+
+@dataclass
+class McpProbe:
+    name: str
+    profiles: list
+    url: str
+    header: str
+    prefix: str
+    token: str
+    auth: str
+    expires_at: datetime.datetime | None
+
+
+@dataclass
+class McpProbeResult:
+    name: str
+    profiles: list
+    auth: str
+    status: str
+    http: str
+    detail: str
+
+
+def parse_mcp_status_args(arguments):
+    name = None
+    profile = None
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "--profile":
+            index += 1
+            if index >= len(arguments) or not arguments[index]:
+                die("--profile requires a name")
+            profile = arguments[index]
+            index += 1
+            continue
+        if argument.startswith("--profile="):
+            profile = argument.split("=", 1)[1]
+            if not profile:
+                die("--profile requires a name")
+            index += 1
+            continue
+        if argument.startswith("-"):
+            die(f"Unknown argument '{argument}'")
+        if name is not None:
+            die("`mcp-status` takes at most one MCP name")
+        name = argument
+        if not MCP_NAME_PATTERN.fullmatch(name):
+            die(f"Invalid MCP name '{name}'")
+        index += 1
+    if profile is not None and not PROFILE_NAME_PATTERN.fullmatch(profile):
+        die(f"Invalid profile name '{profile}'")
+    return name, profile
+
+
+def mcp_profile_usage(opencode):
+    usage = {}
+    profiles = profile_names(opencode)
+    for name, value in profiles.items():
+        profile = require_object(value, f"opencode.profiles.{name}")
+        for mcp_name in profile_mcp_names(profile, name):
+            usage.setdefault(mcp_name, []).append(name)
+    return usage
+
+
+def select_probe_mcp_names(opencode, profile_name, mcp_name):
+    mcps = optional_object(opencode.get("mcps"), "opencode.mcps")
+    usage = mcp_profile_usage(opencode)
+    if profile_name is not None:
+        profiles = profile_names(opencode)
+        if profile_name not in profiles:
+            die(f"profile '{profile_name}' is not in `opencode.profiles`")
+        profile = require_object(
+            profiles[profile_name], f"opencode.profiles.{profile_name}"
+        )
+        names = profile_mcp_names(profile, profile_name)
+    else:
+        names = list(mcps)
+    if mcp_name is not None:
+        if mcp_name not in mcps:
+            die(f"`opencode.mcps.{mcp_name}` does not exist")
+        if profile_name is not None and mcp_name not in names:
+            die(
+                f"profile '{profile_name}' does not use MCP "
+                f"'{mcp_name}'"
+            )
+        names = [mcp_name]
+    for name in names:
+        if name not in mcps:
+            die(f"`opencode.mcps.{name}` does not exist")
+    return names, usage
+
+
+def read_mcp_secret_token(paths, name):
+    path = os.path.join(paths.mcp_secrets_dir, name)
+    try:
+        return read_private_file(path).strip()
+    except FileNotFoundError:
+        return ""
+
+
+def read_oauth_probe_token(paths, name):
+    token = read_mcp_secret_token(paths, name)
+    state = read_oauth_state(paths, name)
+    if not token and state is not None:
+        value = state.get("access_token")
+        if isinstance(value, str):
+            token = value.strip()
+    expires_at = None
+    if state is not None:
+        value = state.get("expires_at")
+        if is_number(value):
+            expires_at = datetime.datetime.fromtimestamp(value).astimezone()
+    return token, expires_at
+
+
+def build_mcp_probe(paths, name, mcp, profiles):
+    url = require_text(mcp.get("url"), f"opencode.mcps.{name}.url")
+    validate_mcp_url(url)
+    header = (
+        optional_text(mcp.get("header"), f"opencode.mcps.{name}.header")
+        or "Authorization"
+    )
+    prefix = mcp.get("prefix")
+    if prefix is None:
+        prefix = "Bearer "
+    if not isinstance(prefix, str):
+        die(f"`opencode.mcps.{name}.prefix` must be a string")
+    oauth = mcp_oauth_config(name, mcp)
+    if oauth is None:
+        token = read_mcp_secret_token(paths, name)
+        if not token:
+            token = require_text(
+                mcp.get("token"), f"opencode.mcps.{name}.token"
+            )
+        return McpProbe(
+            name=name,
+            profiles=profiles,
+            url=url,
+            header=header,
+            prefix=prefix,
+            token=token,
+            auth="static",
+            expires_at=None,
+        )
+    token, expires_at = read_oauth_probe_token(paths, name)
+    if not token:
+        return McpProbeResult(
+            name=name,
+            profiles=profiles,
+            auth="oauth",
+            status="not logged in",
+            http="-",
+            detail=f"run `bin/oc-gateway mcp-login {name}`",
+        )
+    return McpProbe(
+        name=name,
+        profiles=profiles,
+        url=url,
+        header=header,
+        prefix=prefix,
+        token=token,
+        auth="oauth",
+        expires_at=expires_at,
+    )
+
+
+def mcp_probe_headers(probe):
+    headers = {
+        "User-Agent": OAUTH_USER_AGENT,
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    headers[probe.header] = probe.prefix + probe.token
+    return headers
+
+
+def mcp_initialize_body():
+    return json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "oc-gateway", "version": "0"},
+            },
+        }
+    )
+
+
+def mcp_discover_body():
+    return json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "server/discover",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": (
+                        MCP_MODERN_PROTOCOL_VERSION
+                    ),
+                    "io.modelcontextprotocol/clientInfo": {
+                        "name": "oc-gateway",
+                        "version": "0",
+                    },
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                }
+            },
+        }
+    )
+
+
+class McpProbeNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def mcp_probe_post(url, headers, body, timeout):
+    try:
+        request = urllib.request.Request(
+            url,
+            data=body.encode("utf-8"),
+            method="POST",
+            headers=headers,
+        )
+        opener = urllib.request.build_opener(McpProbeNoRedirect())
+        with opener.open(request, timeout=timeout) as response:
+            status = response.status
+            response_headers = dict(response.headers.items())
+            content_type = (
+                header_value(response_headers, "content-type") or ""
+            ).lower()
+            if "text/event-stream" not in content_type:
+                text = response.read().decode("utf-8", "replace")
+                return status, text, response_headers
+            text = read_sse_message(response, timeout)
+            return status, text, response_headers
+    except urllib.error.HTTPError as error:
+        text = error.read().decode("utf-8", "replace")
+        error_headers = dict(error.headers.items()) if error.headers else {}
+        return error.code, text, error_headers
+    except TimeoutError as error:
+        raise OAuthError(
+            f"{url} did not answer within {timeout} seconds"
+        ) from error
+    except (OSError, ValueError) as error:
+        raise OAuthError(f"cannot reach {url}: {error}") from error
+
+
+def sse_payload_is_response(text):
+    try:
+        message = json.loads(text)
+    except ValueError:
+        return False
+    return isinstance(message, dict) and (
+        "result" in message or "error" in message
+    )
+
+
+def read_sse_message(response, timeout):
+    deadline = time.monotonic() + timeout
+    data = []
+    while time.monotonic() < deadline:
+        raw = response.readline()
+        if not raw:
+            break
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if line == "":
+            text = "\n".join(data)
+            if data and sse_payload_is_response(text):
+                return text
+            data = []
+            continue
+        if line.startswith("data:"):
+            data.append(line[5:].lstrip())
+    return "\n".join(data)
+
+
+def mcp_response_message(text):
+    try:
+        message = json.loads(text)
+    except ValueError:
+        message = None
+    if isinstance(message, dict):
+        return message
+    data = []
+    for line in text.splitlines():
+        if line.startswith("data:"):
+            data.append(line[5:].lstrip())
+            continue
+        if line == "" and data:
+            return mcp_response_message("\n".join(data))
+    if data:
+        return mcp_response_message("\n".join(data))
+    return None
+
+
+def mcp_error_text(error):
+    if not isinstance(error, dict):
+        return "unknown error"
+    code = error.get("code")
+    message = error.get("message")
+    text = "" if code is None else str(code)
+    if isinstance(message, str) and message:
+        text = f"{text}: {message}" if text else message
+    return text or "unknown error"
+
+
+def mcp_snippet(text):
+    text = " ".join(text.split())
+    if not text:
+        return "empty response"
+    if len(text) > MCP_PROBE_DETAIL_LIMIT:
+        text = text[: MCP_PROBE_DETAIL_LIMIT - 3] + "..."
+    return text
+
+
+def mcp_auth_detail(probe):
+    if probe.auth == "key":
+        return (
+            "the gateway rejected the profile key or an upstream "
+            "returned 401; check the upstream rows and "
+            "`bin/oc-gateway logs`"
+        )
+    if probe.auth == "static":
+        return (
+            "token rejected; check the token in 1Password and "
+            "run `bin/oc-gateway reload`"
+        )
+    prefix = ""
+    now = datetime.datetime.now().astimezone()
+    if probe.expires_at is not None and probe.expires_at <= now:
+        prefix = (
+            f"the access token expired at "
+            f"{probe.expires_at.isoformat()}; "
+        )
+    return (
+        f"{prefix}run `bin/oc-gateway mcp-refresh {probe.name}`, then "
+        f"`bin/oc-gateway mcp-login {probe.name}` if the refresh fails"
+    )
+
+
+def mcp_connected_detail(result, probe):
+    parts = []
+    if isinstance(result, dict):
+        protocol = result.get("protocolVersion")
+        if isinstance(protocol, str):
+            parts.append(f"initialize {protocol}")
+        server = result.get("serverInfo")
+        if isinstance(server, dict):
+            name = server.get("name")
+            version = server.get("version")
+            if isinstance(name, str) and name:
+                text = name
+                if isinstance(version, str) and version:
+                    text += f" {version}"
+                parts.append(text)
+    if probe.auth == "oauth" and probe.expires_at is not None:
+        parts.append(f"token expires {probe.expires_at.isoformat()}")
+    return ", ".join(parts) or "initialize accepted"
+
+
+def mcp_failure_outcome(probe, status, text):
+    http = str(status)
+    if status == 401:
+        return "unauthorized", http, mcp_auth_detail(probe)
+    if status == 403:
+        return "forbidden", http, mcp_auth_detail(probe)
+    if 300 <= status < 400:
+        return "redirected", http, "update the MCP URL"
+    if status == 404:
+        return "not found", http, "check the MCP URL"
+    if status in (400, 405, 406, 415, 422):
+        return "rejected", http, "the server refused the MCP handshake"
+    if status == 408:
+        return "timeout", http, "the server timed out"
+    if status == 429:
+        return (
+            "rate limited",
+            http,
+            "the server asked the client to retry later",
+        )
+    if 500 <= status < 600:
+        return "server error", http, mcp_snippet(text)
+    return "HTTP error", http, mcp_snippet(text)
+
+
+def mcp_initialize_outcome(probe, status, text):
+    if not 200 <= status < 300:
+        return mcp_failure_outcome(probe, status, text)
+    http = str(status)
+    message = mcp_response_message(text)
+    if message is None:
+        return "unexpected response", http, mcp_snippet(text)
+    if "result" in message:
+        return (
+            "connected",
+            http,
+            mcp_connected_detail(message["result"], probe),
+        )
+    error = message.get("error")
+    if isinstance(error, dict):
+        return "error", http, mcp_error_text(error)
+    return "unexpected response", http, mcp_snippet(text)
+
+
+def mcp_discover_outcome(probe, status, text):
+    http = str(status)
+    if status == 401:
+        return "failed", (
+            "unauthorized",
+            http,
+            "server/discover rejected the token; the gateway cannot "
+            "negotiate the connection. "
+            + mcp_auth_detail(probe),
+        )
+    if status == 403:
+        return "failed", (
+            "forbidden",
+            http,
+            "server/discover rejected the token; the gateway cannot "
+            "negotiate the connection. "
+            + mcp_auth_detail(probe),
+        )
+    if not 200 <= status < 300:
+        outcome, http, detail = mcp_failure_outcome(probe, status, text)
+        return "failed", (outcome, http, f"server/discover: {detail}")
+    message = mcp_response_message(text)
+    if message is None:
+        return "failed", (
+            "unexpected response",
+            http,
+            "server/discover: " + mcp_snippet(text),
+        )
+    if "result" in message:
+        return "connected", (
+            "connected",
+            http,
+            f"server/discover {MCP_MODERN_PROTOCOL_VERSION}",
+        )
+    error = message.get("error")
+    if isinstance(error, dict):
+        code = error.get("code")
+        if code in MCP_DISCOVERY_REJECTION_CODES:
+            return "legacy", (
+                "legacy",
+                http,
+                "server/discover rejected: " + mcp_error_text(error),
+            )
+        return "failed", (
+            "error",
+            http,
+            "server/discover: " + mcp_error_text(error),
+        )
+    return "failed", (
+        "unexpected response",
+        http,
+        "server/discover: " + mcp_snippet(text),
+    )
+
+
+def mcp_terminate_probe_session(probe, session_id):
+    headers = {
+        probe.header: probe.prefix + probe.token,
+        "mcp-session-id": session_id,
+    }
+    try:
+        request = urllib.request.Request(
+            probe.url, method="DELETE", headers=headers
+        )
+        opener = urllib.request.build_opener(McpProbeNoRedirect())
+        with opener.open(
+            request, timeout=MCP_PROBE_TIMEOUT_SECONDS
+        ) as response:
+            response.read()
+    except (OSError, ValueError):
+        pass
+
+
+def mcp_discover_headers(probe):
+    headers = mcp_probe_headers(probe)
+    headers["mcp-protocol-version"] = MCP_MODERN_PROTOCOL_VERSION
+    headers["mcp-method"] = "server/discover"
+    return headers
+
+
+def probe_mcp(probe):
+    try:
+        status, text, _ = mcp_probe_post(
+            probe.url,
+            mcp_discover_headers(probe),
+            mcp_discover_body(),
+            MCP_PROBE_TIMEOUT_SECONDS,
+        )
+    except OAuthError as error:
+        return McpProbeResult(
+            name=probe.name,
+            profiles=probe.profiles,
+            auth=probe.auth,
+            status="unreachable",
+            http="-",
+            detail="server/discover: " + str(error),
+        )
+    kind, result = mcp_discover_outcome(probe, status, text)
+    if kind != "legacy":
+        outcome, http, detail = result
+        return McpProbeResult(
+            name=probe.name,
+            profiles=probe.profiles,
+            auth=probe.auth,
+            status=outcome,
+            http=http,
+            detail=detail,
+        )
+    _, _, discovery_detail = result
+    try:
+        status, text, response_headers = mcp_probe_post(
+            probe.url,
+            mcp_probe_headers(probe),
+            mcp_initialize_body(),
+            MCP_PROBE_TIMEOUT_SECONDS,
+        )
+    except OAuthError as error:
+        return McpProbeResult(
+            name=probe.name,
+            profiles=probe.profiles,
+            auth=probe.auth,
+            status="unreachable",
+            http="-",
+            detail=f"{discovery_detail}; initialize: {error}",
+        )
+    outcome, http, detail = mcp_initialize_outcome(probe, status, text)
+    if outcome == "connected":
+        detail = f"legacy, {detail} ({discovery_detail})"
+    else:
+        detail = f"{discovery_detail}; initialize: {detail}"
+    session_id = header_value(response_headers, "mcp-session-id")
+    if 200 <= status < 300 and session_id:
+        mcp_terminate_probe_session(probe, session_id)
+    return McpProbeResult(
+        name=probe.name,
+        profiles=probe.profiles,
+        auth=probe.auth,
+        status=outcome,
+        http=http,
+        detail=detail,
+    )
+
+
+def read_profile_key(paths, profile):
+    path = os.path.join(paths.keys_dir, profile)
+    try:
+        key = read_private_file(path).strip()
+    except FileNotFoundError:
+        return None
+    return key or None
+
+
+def gateway_probe(paths, profile):
+    state = container_state(paths)
+    if state is None or not state.running or not state.address:
+        return McpProbeResult(
+            name="agentgateway",
+            profiles=[profile],
+            auth="key",
+            status="stopped",
+            http="-",
+            detail="run `bin/oc-gateway start`",
+        )
+    key = read_profile_key(paths, profile)
+    if key is None:
+        return McpProbeResult(
+            name="agentgateway",
+            profiles=[profile],
+            auth="key",
+            status="no key",
+            http="-",
+            detail=f"run `bin/oc-gateway start --profile {profile}`",
+        )
+    return McpProbe(
+        name="agentgateway",
+        profiles=[profile],
+        url=f"http://{state.address}:{GATEWAY_PORT}/mcp",
+        header="Authorization",
+        prefix="Bearer ",
+        token=key,
+        auth="key",
+        expires_at=None,
+    )
+
+
+def print_mcp_status(results):
+    headers = ("MCP", "STATUS", "AUTH", "HTTP", "PROFILES", "DETAIL")
+    rows = []
+    for result in results:
+        profiles = ", ".join(result.profiles) or "-"
+        rows.append(
+            (
+                result.name,
+                result.status,
+                result.auth,
+                result.http,
+                profiles,
+                mcp_snippet(result.detail),
+            )
+        )
+    widths = []
+    for index, header in enumerate(headers):
+        width = len(header)
+        for row in rows:
+            width = max(width, len(row[index]))
+        widths.append(width)
+    print(
+        "  ".join(
+            header.ljust(widths[index])
+            for index, header in enumerate(headers[:-1])
+        )
+        + "  "
+        + headers[-1]
+    )
+    print("  ".join("-" * width for width in widths[:-1]))
+    for row in rows:
+        line = "  ".join(
+            row[index].ljust(widths[index])
+            for index in range(len(headers) - 1)
+        )
+        print(f"{line}  {row[-1]}")
+
+
+def command_mcp_status(arguments):
+    mcp_name, profile_name = parse_mcp_status_args(arguments)
+    paths = Paths()
+    opencode = load_opencode(paths)
+    names, usage = select_probe_mcp_names(
+        opencode, profile_name, mcp_name
+    )
+    if not names and profile_name is None:
+        log("No MCP servers selected")
+        return 0
+    mcps = optional_object(opencode.get("mcps"), "opencode.mcps")
+    probes = []
+    results = {}
+    gateway_result = None
+    if profile_name is not None:
+        probe = gateway_probe(paths, profile_name)
+        if isinstance(probe, McpProbeResult):
+            gateway_result = probe
+        else:
+            probes.append(probe)
+    for name in names:
+        mcp = require_object(mcps[name], f"opencode.mcps.{name}")
+        probe = build_mcp_probe(paths, name, mcp, usage.get(name, []))
+        if isinstance(probe, McpProbeResult):
+            results[name] = probe
+        else:
+            probes.append(probe)
+    if probes:
+        workers = min(MCP_PROBE_MAX_WORKERS, len(probes))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            for result in executor.map(probe_mcp, probes):
+                if result.auth == "key":
+                    gateway_result = result
+                else:
+                    results[result.name] = result
+    ordered = [results[name] for name in names]
+    if gateway_result is not None:
+        ordered.insert(0, gateway_result)
+    print_mcp_status(ordered)
+    connected = sum(
+        1 for result in ordered if result.status == "connected"
+    )
+    label = "server" if len(ordered) == 1 else "servers"
+    log(
+        f"{len(ordered)} MCP {label}: {connected} connected, "
+        f"{len(ordered) - connected} not connected"
+    )
+    return 0 if connected == len(ordered) else 1
 
 
 def ensure_private_dir(path):
