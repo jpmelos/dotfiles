@@ -127,7 +127,7 @@ async function fixModel(ctx, sessionID) {
 }
 
 export default {
-  id: "configured_model",
+  id: "configured_models",
   setup: async (ctx) => {
     await ctx.session.hook("prompt", async (event) => {
       try {
