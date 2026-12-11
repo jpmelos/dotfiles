@@ -1,7 +1,18 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "update": "disable",
-  "enabled_providers": ["agentgateway*"],
+  "policies": [
+    {
+      "action": "provider.use",
+      "resource": "*",
+      "effect": "deny"
+    },
+    {
+      "action": "provider.use",
+      "resource": "agentgateway*",
+      "effect": "allow"
+    }
+  ],
   "permissions": [
     {
       "action": "*",
