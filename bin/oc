@@ -247,10 +247,10 @@
 # /
 # /   `tools` is the reviewed allowlist. An MCP entry with no
 # /   listed tool denies every tool call. The gateway lists only the
-# /   tools that the profile may call. `fast_tools` names tools that
-# /   OpenCode asks about, as `name:tool` text. The launcher adds an
-# /   OpenCode allow rule for each tool in `tools`, and a fast permission
-# /   for each tool in `fast_tools`.
+# /   tools that the profile may call. `asking_tools` names tools that
+# /   OpenCode asks about. The launcher adds every asking tool to the
+# /   gateway list. It adds an OpenCode allow rule for each tool in
+# /   `tools`, and an OpenCode ask rule for each tool in `asking_tools`.
 # /
 # /   A profile sets `providers` as a list of provider names, `model` in
 # /   `provider/model` or `provider/model#variant` form, `mcps` as a list
@@ -288,12 +288,10 @@
 # /   The old `mcp_servers` object is not read. Use `opencode.mcps` and
 # /   `opencode.profiles.<name>.mcps` instead.
 # /
-# /   `auto_title`, `permissions`, and `fast_permissions` keep their
-# /   meaning. The `permissions` list holds extra rules as
-# /   `action:resource:effect` strings, after the rules of the origin
-# /   file. The last matching rule wins. The `fast_permissions` list
-# /   holds the toggle entries of the `/fp` command as
-# /   `name:action:resource` strings.
+# /   `auto_title` and `permissions` keep their meaning. The
+# /   `permissions` list holds extra rules as `action:resource:effect`
+# /   strings, after the rules of the origin file. The last matching
+# /   rule wins.
 # /
 # /   The origin `AGENTS.md` loads as the global instructions file.
 # /   Project configurations stay disabled
@@ -531,7 +529,6 @@ RESERVED_ENV_VARS = frozenset(
         "AGENT_AUTO_TITLE",
         "AGENT_BROWSER_EXECUTABLE_PATH",
         "AGENT_CONTAINER_NAME",
-        "AGENT_FAST_PERMISSIONS",
         "AGENT_GATEWAY_TOKEN",
         "AGENT_PROFILE",
         "AGENT_PROJECT_ROOT",
@@ -735,9 +732,6 @@ def main():
     config_content = build_config_content(
         profile_config, profile, gateway_plan
     )
-    fast_permissions = build_fast_permissions(
-        profile_config, profile, gateway_plan
-    )
     log(
         f"Gateway: {gateway_plan['ip']}:3000 "
         f"(profile key in {GATEWAY_TOKEN_ENV})"
@@ -808,7 +802,6 @@ def main():
         docker_env_values=docker_env_values,
         auto_title=auto_title,
         config_content=config_content,
-        fast_permissions=fast_permissions,
         docker_image_name=image_spec.name,
         container_name=container_name,
         harness_print_mode=options.harness_print_mode,
@@ -1724,18 +1717,6 @@ def build_config_content(profile_config, profile, gateway_plan):
     return json.dumps(content)
 
 
-def build_fast_permissions(profile_config, profile, gateway_plan):
-    # Returns the fast permission entries of the profile as JSON text for
-    # `AGENT_FAST_PERMISSIONS`, or `None` when the profile adds none.
-    entries = merge_fast_permission_entries(
-        gateway_plan.get("fast_permissions"),
-        resolve_profile_fast_permissions(profile_config, profile),
-    )
-    if not entries:
-        return None
-    return json.dumps(entries)
-
-
 def merge_permission_rules(inferred, explicit):
     # Returns the inferred gateway rules first, then the profile rules. The
     # profile rules come last, so an explicit rule wins over an inferred one.
@@ -1756,27 +1737,6 @@ def merge_permission_rules(inferred, explicit):
                 continue
             seen.add(key)
             result.append(rule)
-    return result
-
-
-def merge_fast_permission_entries(inferred, explicit):
-    # Returns the inferred fast entries and the profile fast entries without
-    # a repeated action and resource. A profile entry replaces an inferred
-    # entry with the same action and resource.
-    result = []
-    index = {}
-    for entries in (inferred, explicit):
-        if not isinstance(entries, list):
-            continue
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            key = (entry.get("action"), entry.get("resource"))
-            if key in index:
-                result[index[key]] = entry
-                continue
-            index[key] = len(result)
-            result.append(entry)
     return result
 
 
@@ -1826,57 +1786,6 @@ def parse_permission_entry(entry):
     if effect not in ("allow", "deny", "ask"):
         return None
     return {"action": action, "resource": resource, "effect": effect}
-
-
-def resolve_profile_fast_permissions(profile_config, profile):
-    # Returns the fast permission entries of the profile, in the order given,
-    # without duplicates. A profile without `fast_permissions` adds none.
-    # Entries hold `name:action:resource` text, such as
-    # `GitHub search:github_search_repositories:*`. Other entries are skipped
-    # with a warning.
-    fast_permissions = profile_config.get("fast_permissions")
-    if fast_permissions is None:
-        return []
-    if not isinstance(fast_permissions, list):
-        log(
-            f"Warning: the `fast_permissions` of profile "
-            f"'{profile}' is not a list, "
-            "fast permissions not set"
-        )
-        return []
-    extra_fast_permissions = []
-    for entry in fast_permissions:
-        parsed = parse_fast_permission_entry(entry)
-        if parsed is None:
-            log(
-                f"Warning: the `fast_permissions` of profile "
-                f"'{profile}' holds an entry "
-                "that is not `name:action:resource` text with a non-empty "
-                "`name`, a non-empty text `action`, and a non-empty text "
-                "`resource`, skipping it"
-            )
-            continue
-        if parsed not in extra_fast_permissions:
-            extra_fast_permissions.append(parsed)
-    return extra_fast_permissions
-
-
-def parse_fast_permission_entry(entry):
-    # Returns the fast permission entry object for `name:action:resource`
-    # text `entry`, or `None` when `entry` has another form.
-    if not isinstance(entry, str):
-        return None
-    parts = entry.split(":")
-    if len(parts) != 3:
-        return None
-    name, action, resource = parts
-    if not name:
-        return None
-    if not action:
-        return None
-    if not resource:
-        return None
-    return {"name": name, "action": action, "resource": resource}
 
 
 # -----------------------------------------------------------------------------
@@ -2736,8 +2645,6 @@ class RunConfig:
     auto_title: str | None
     # The OpenCode configuration of the profile as JSON text, or `None`.
     config_content: str | None
-    # The fast permission entries of the profile as JSON text, or `None`.
-    fast_permissions: str | None
     docker_image_name: str
     container_name: str
     harness_print_mode: bool
@@ -3028,17 +2935,15 @@ def auto_title_args(auto_title):
 
 
 def profile_settings_args(run_config):
-    # Returns the `docker run` arguments that set `OPENCODE_CONFIG_CONTENT`
-    # and `AGENT_FAST_PERMISSIONS`, and the values that the environment of the
-    # `docker` command must hold for them. Only the names go on the command
-    # line, because the config content can hold a secret reference. Docker
-    # reads each value from its own environment under that name. A setting
-    # that the profile does not have passes no variable.
+    # Returns the `docker run` arguments that set `OPENCODE_CONFIG_CONTENT`,
+    # and the value that the environment of the `docker` command must hold
+    # for it. Only the name goes on the command line, because the config
+    # content can hold a secret reference. Docker reads the value from its
+    # own environment under that name. A profile with no config content
+    # passes no variable.
     values = {}
     if run_config.config_content is not None:
         values["OPENCODE_CONFIG_CONTENT"] = run_config.config_content
-    if run_config.fast_permissions is not None:
-        values["AGENT_FAST_PERMISSIONS"] = run_config.fast_permissions
     args = []
     for name in values:
         args += ["--env", name]

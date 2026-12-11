@@ -529,25 +529,15 @@ def opencode_tool_action(server_name, profile, mcp_name, tool_pattern):
     return f"{server_name}_{normalized}"
 
 
-def opencode_permission(server_name, profile, mcp_name, tool_pattern):
+def opencode_permission(
+    server_name, profile, mcp_name, tool_pattern, effect="allow"
+):
     return {
         "action": opencode_tool_action(
             server_name, profile, mcp_name, tool_pattern
         ),
         "resource": "*",
-        "effect": "allow",
-    }
-
-
-def opencode_fast_permission(
-    server_name, label, profile, mcp_name, tool_name
-):
-    return {
-        "name": label,
-        "action": opencode_tool_action(
-            server_name, profile, mcp_name, tool_name
-        ),
-        "resource": "*",
+        "effect": effect,
     }
 
 
@@ -563,56 +553,44 @@ def mcp_tool_policy(mcp_name, mcp):
                 f"`opencode.mcps.{mcp_name}.tools` must name each "
                 "reviewed tool or a name prefix, not `*`"
             )
-    fast_value = mcp.get("fast_tools")
-    if fast_value is None:
-        fast_value = []
-    if not isinstance(fast_value, list):
-        die(f"`opencode.mcps.{mcp_name}.fast_tools` must be a list")
-    fast_entries = []
-    fast_names = []
-    for entry in fast_value:
-        if not isinstance(entry, str):
+    asking_value = mcp.get("asking_tools")
+    if asking_value is None:
+        asking_value = []
+    if not isinstance(asking_value, list):
+        die(f"`opencode.mcps.{mcp_name}.asking_tools` must be a list")
+    asking_tools = []
+    for tool in asking_value:
+        if not isinstance(tool, str) or not tool:
             die(
-                f"`opencode.mcps.{mcp_name}.fast_tools` holds an invalid entry"
-            )
-        label, separator, tool = entry.partition(":")
-        if not separator or not label or not tool:
-            die(
-                f"`opencode.mcps.{mcp_name}.fast_tools` entry "
-                f"'{entry}' is not `name:tool` text"
-            )
-        if ":" in tool:
-            die(
-                f"`opencode.mcps.{mcp_name}.fast_tools` entry "
-                f"'{entry}' holds a colon in the tool name"
+                f"`opencode.mcps.{mcp_name}.asking_tools` holds an "
+                "invalid entry"
             )
         if tool == "*" or tool.endswith("*"):
             die(
-                f"`opencode.mcps.{mcp_name}.fast_tools` entry "
-                f"'{entry}' must name one tool, not a prefix"
+                f"`opencode.mcps.{mcp_name}.asking_tools` entry "
+                f"'{tool}' must name one tool, not a prefix"
             )
-        if tool in fast_names:
+        if tool in asking_tools:
             die(
-                f"`opencode.mcps.{mcp_name}.fast_tools` names the tool "
+                f"`opencode.mcps.{mcp_name}.asking_tools` names the tool "
                 f"'{tool}' more than once"
             )
-        fast_entries.append((label, tool))
-        fast_names.append(tool)
-    for tool in fast_names:
+        asking_tools.append(tool)
+    for tool in asking_tools:
         for pattern in tool_list:
             if pattern.endswith("*") and tool.startswith(pattern[:-1]):
                 die(
-                    f"the fast tool '{tool}' of "
+                    f"the asking tool '{tool}' of "
                     f"`opencode.mcps.{mcp_name}` is covered by the "
                     f"prefix '{pattern}' in `tools`. List it as a "
                     "concrete tool instead"
                 )
     all_tools = list(tool_list)
-    for tool in fast_names:
+    for tool in asking_tools:
         if tool not in all_tools:
             all_tools.append(tool)
-    allow_tools = [tool for tool in tool_list if tool not in fast_names]
-    return allow_tools, fast_entries, all_tools
+    allow_tools = [tool for tool in tool_list if tool not in asking_tools]
+    return allow_tools, asking_tools, all_tools
 
 
 # -----------------------------------------------------------------------------
@@ -1443,10 +1421,9 @@ def build_gateway(paths, opencode):
         }
         client_server_names = mcp_client_server_names(profile_protocols)
         inferred_permissions = []
-        fast_permissions = []
         for mcp_name in profile_mcps:
             mcp = mcp_defs[mcp_name]
-            allow_tools, fast_entries, all_tools = mcp_tool_policy(
+            allow_tools, asking_tools, all_tools = mcp_tool_policy(
                 mcp_name, mcp
             )
             target = build_mcp_target(mcp_name, name, mcp, paths)
@@ -1463,10 +1440,10 @@ def build_gateway(paths, opencode):
                         server_name, name, mcp_name, tool
                     )
                 )
-            for label, tool in fast_entries:
-                fast_permissions.append(
-                    opencode_fast_permission(
-                        server_name, label, name, mcp_name, tool
+            for tool in asking_tools:
+                inferred_permissions.append(
+                    opencode_permission(
+                        server_name, name, mcp_name, tool, effect="ask"
                     )
                 )
 
@@ -1499,7 +1476,6 @@ def build_gateway(paths, opencode):
             profile_protocols,
         )
         plan["permissions"] = inferred_permissions
-        plan["fast_permissions"] = fast_permissions
         plans[name] = plan
         profile_public_models[name] = list(exposed_models)
 
