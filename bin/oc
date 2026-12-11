@@ -227,7 +227,8 @@
 # /   reference. An entry with no `token` uses OAuth. `mcp_protocol`
 # /   selects the handshake with the upstream server: `initialize` or
 # /   `server_discover`. It defaults to `server_discover`. Use
-# /   `initialize` for a server that rejects the modern probe.
+# /   `initialize` for a server that rejects the modern probe. OpenCode
+# /   lists each MCP as its own server, under the MCP name.
 # /
 # /   `oauth` holds the client settings for a remote OAuth server.
 # /   `client_id` is a pre-registered client ID. Without it, the helper
