@@ -182,6 +182,4 @@ have priority.
 
 Follow these additional instructions:
 
-```
 $ARGUMENTS
-```

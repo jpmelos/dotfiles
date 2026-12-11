@@ -69,43 +69,25 @@ Order micro-commits from foundation to finish:
 - Continue only after the user approves the plan.
 - Do not start section 3 without approval.
 
-## 3. Create micro-commits
+## 3. Create micro-commits and branches
 
-Use `git add` and `git apply --cached` to stage. Use `ai_git_commit` to commit.
-Use `ai_git_new_branch` to create branches.
-
-For each micro-commit in plan order, complete these actions:
-
-- Run `git add <path> ...` with the file paths of the micro-commit. Two
-  micro-commits can change the same file when each change forms a separate
-  logical unit. When one file holds two units, stage hunks with
-  `git apply --cached`.
-- Run `git status --short` and `git diff --cached` to confirm that the stage
-  matches the plan.
-- If the stage does not match the plan, run `ai_git_restore`. Stage again from
-  scratch.
-- Run `ai_git_commit <message>` to commit the staged content.
+Create the micro-commits.
 
 After the micro-commits, create branches. Apply these rules:
 
 - If the plan holds one PR group, create no branch.
 - If the plan holds more than one PR group, create one branch at the tip of
   each PR group.
-- Run `git log --oneline -n <count>` to find each tip SHA.
-- Run `ai_git_new_branch <branch-name> <sha>` for each tip with the branch name
-  from the plan.
 
-If a stage is empty or a commit fails, stop. Report the state in the chat. Do
-not continue with later micro-commits.
-
-If a branch creation fails, stop. Report the state in the chat.
+If the staging area is empty or a commit fails, stop. Report the state in the
+chat. Do not continue with later micro-commits. If a branch creation fails,
+stop. Report the state in the chat.
 
 ## 4. Verify and report
 
-Run `git status --short` to confirm that no planned change remains uncommitted.
+Confirm that no planned change remains uncommitted.
 
-Run `git log --oneline -n <count>` for the new commits to confirm the story
-order.
+Review the Git history for the new commits to confirm the story order.
 
 Do not run compilers, linters, or tests.
 
@@ -119,6 +101,4 @@ have priority.
 
 Follow these additional instructions:
 
-```
 $ARGUMENTS
-```

@@ -160,73 +160,27 @@
   - If the commands fail to run, report that you can't run the linters or
     tests.
 - Regarding `git`:
-  - Read-only `git` commands run without explicit permission. Examples:
-    `git log`, `git show`, `git status`.
-  - *Never* run a `git` command with side effects unless the user explicitly
-    asks for that exact action. Staging and committing belong to the user
-    alone. Leave your work unstaged and report what you changed instead, unless
-    you've been explicitly asked otherwise.
-  - Assume that everything in the staging area is there because the user staged
-    it on purpose. Never unstage anything unless a task that you need to run
-    requires it.
-  - When the user asks you to stage or to commit, use these commands.
-    - To stage files, run `git add <path> ...`.
-    - To stage hunks, run `git apply --cached <patch> ...`.
-    - To empty the staging area, run `ai_git_restore`. It takes no arguments.
-      If you stage the wrong files, run this command and stage them again from
-      zero.
-    - To commit, run `ai_git_commit Commit message goes here`. This commits
-      only the contents of the staging area.
-    - To stage all changes and commit them in one step, run
-      `ai_git_commit -a Commit message goes here`.
-    - To create a new branch at a commit, run
-      `ai_git_new_branch <branch-name> <sha>`. This creates a branch that
-      points at the commit.
-    - Name new branches as `jpmelos-{what the changeset does}`.
-      - For example: `jpmelos-index-numbers-by-assigned-group`.
-      - When the work addresses an issue, include the issue number as
-        `jpmelos-{issue number}-{what the changeset does}`.
-        - For example: `jpmelos-org-1705-clear-stale-pins-on-auto-agents`.
-    - `ai_git_reset <ref>` moves the current branch to `ref` and keeps commit
-      changes in the worktree.
-      - The command fails unless `ref` is an ancestor of `HEAD` and each commit
-        after `ref` exists only on the current branch.
-      - After the reset, the original tip remains in `ORIG_HEAD`.
-      - To undo recent commits but keep their changes in the worktree, run
-        `ai_git_reset <ref>`.
-      - To change an older commit on the current branch, use this sequence.
-        - Record the commit messages after the target commit.
-        - Run `ai_git_reset <parent-of-target>`.
-        - Edit files to fold the fix into the target commit.
-        - Recreate each undone commit in order with `ai_git_commit`.
-  - *Never* delete a commit, except with `ai_git_reset` after the user asks to
-    change history.
-  - *Never* call a `git` command with side effects directly (`git restore`,
-    `git commit`, etc), except for `git add` and `git apply`.
+  - Pass `--no-gpg-sign --no-verify` to `git commit` every time you create a
+    commit. The flags stop the commit signature and the commit checks.
+  - To continue a rebase that started with commit signing, run this command
+    before `git -c commit.gpgsign=false rebase --continue`:
+    ```
+    for state in rebase-merge rebase-apply; do
+        rm -f "$(git rev-parse --git-path "$state/gpg_sign_opt")"
+    done
+    ```
+    The rebase reuses the saved signing option, so `-c commit.gpgsign=false`
+    alone does not stop the signature.
 - To rename or delete files, use `safe_mv` and `safe_rm` instead of `mv` and
   `rm`. To delete directories, use `safe_rm -r` instead of `rmdir`. The CLI is
   otherwise identical to that of `mv` and `rm` respectively.
-- To find files or directories by name, use `rg --files | rg <pattern>` or
-  `rg --files --glob '<pattern>'`. *Never* use `find`.
-- If `Write` or `Edit` is denied on a file, *immediately* retry via a sibling
-  path and `safe_mv` — do *not* stop and ask the user.
-  - To write: create the content at `.bashrc.temp`, then
-    `safe_mv .bashrc.temp .bashrc`.
-  - To edit: first `safe_mv .bashrc .bashrc.temp`, edit `.bashrc.temp`, then
-    `safe_mv .bashrc.temp .bashrc`.
-- When a tool call or command is denied due to permissions, read
-  `~/.config/opencode/opencode.json` and the `OPENCODE_CONFIG_CONTENT`
-  environment variable to discover the alternatives allowed, if any.
 
 # Browser
 
 `agent-browser` controls a real Chromium browser. It opens pages, reads
 content, and performs input actions. It works with dynamic pages and logged-in
-sessions.
-
-`WebSearch` finds pages. `WebFetch` reads simple static pages. `agent-browser`
-handles pages that `WebFetch` cannot read and tasks that need clicks, text
-entry, or login.
+sessions. `agent-browser` handles pages that `WebFetch` cannot read and tasks
+that need clicks, text entry, or login.
 
 `agent-browser -h` lists the current commands and options.
 

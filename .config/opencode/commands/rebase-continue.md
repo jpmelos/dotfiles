@@ -2,14 +2,14 @@
 description: Resolve rebase conflicts. Usage: [additional instructions]
 ---
 
-You are in the middle of a rebase with a conflict. The rebase stops for each
+You are in the middle of a rebase with conflicts. The rebase stops for each
 conflict. You resolve each conflict in turn.
 
 Complete the loop below. Repeat until the rebase ends.
 
 1. Inspect and resolve the conflict.
 2. Stage all the changes.
-3. Continue the rebase: Run `ai_git_rebase_continue`.
+3. Continue the rebase.
 4. Repeat or report.
    - If the command reports a new conflict, return to section 1.
    - If the command completes the rebase, report the result in the chat.
@@ -22,6 +22,4 @@ have priority.
 
 Follow these additional instructions:
 
-```
 $ARGUMENTS
-```
