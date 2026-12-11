@@ -1,5 +1,5 @@
 ---
-description: Implement a task in a new worktree. Usage: task or task description [-- additional instructions]
+description: Implement a task in a new worktree. Usage: task [-- additional instructions]
 ---
 
 Start a new agent in a new worktree. The new agent implements the task at the
@@ -18,22 +18,36 @@ If the task is empty, stop. Ask the user which task to implement.
 
 The task can be any of these items:
 
-- A reference that describes a task, like an items in an issue tracker, of a
+- A reference that describes a task, like an item in an issue tracker, or a
   path to a file with a plan.
 - A description of a task written directly in the arguments.
+- A command or a skill invocation at the start, followed by its arguments.
+
+When the task starts with `/` or `@`, the first token names a command or a
+skill. The rest of the task holds the arguments for that command or skill. The
+new agent must start with a call to that command or skill.
 
 Read the task at its source. Do not guess its content. When the task is a
 description written directly in the arguments, the arguments are the source.
 The additional instructions can tell you information about the task, like how
-to get more details or in which repository the task should be execute. They are
-not to be shared with the new agent.
+to get more details or in which repository the task should be executed. They
+are not to be shared with the new agent.
 
 ## 2. Decide what the new agent needs
 
 Pass as little information as possible. The new agent reads the tracker and the
 code by itself.
 
-Ideally, the prompt is one line: `Implement <task>.` Name the task by its
+When the task starts with `/` or `@`, the prompt starts with that token, and
+the new agent invokes that command or skill first. Keep the rest of the task as
+the arguments of the command or skill. You're allowed to rephrase those
+arguments if that would improve how they read. Do not put `Implement` before
+the token. For example, the task
+`/plan Plan the migration of the settings table.` starts the new agent with the
+`/plan` command, and the command receives
+`Plan the migration of the settings table.` or a rephrasing of that.
+
+Otherwise, the prompt is one line: `Implement <task>.` Name the task by its
 canonical reference. Example prompts:
 
 - `Implement ORG-2718.`
