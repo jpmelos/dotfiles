@@ -9,6 +9,9 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 # one from the environment.
 # The options file goes in `RIPGREP_CONFIG_PATH`, the variable that ripgrep
 # reads it from.
+# The call drops `--no-config` from the arguments before the `--` separator,
+# so a caller cannot turn off the options file. Arguments after `--` stay
+# unchanged.
 
 # Print the options file of the current project, or nothing when none exists.
 project_config_path() {
@@ -62,8 +65,22 @@ if [ -n "$config_path" ]; then
     export RIPGREP_CONFIG_PATH
 fi
 
+# Drop `--no-config` from the arguments before the `--` separator. A
+# `--no-config` after `--` is a path or a pattern, so it stays.
+arguments=()
+after_separator=false
+for argument in "$@"; do
+    if [ "$after_separator" = false ] && [ "$argument" = "--" ]; then
+        after_separator=true
+    fi
+    if [ "$after_separator" = false ] && [ "$argument" = "--no-config" ]; then
+        continue
+    fi
+    arguments+=("$argument")
+done
+
 ripgrep="$(original_ripgrep)" || {
     echo "Error: no other rg in PATH." >&2
     exit 1
 }
-exec "$ripgrep" "$@"
+exec "$ripgrep" ${arguments[@]+"${arguments[@]}"}
