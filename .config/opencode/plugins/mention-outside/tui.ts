@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin/tui"
 import type { TextareaRenderable } from "@opentui/core"
+import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { onCleanup, onMount } from "solid-js"
@@ -15,19 +16,33 @@ type OutsideSearch = {
   fragment: string
 }
 
+// A path inside the location can reach outside it through a symbolic link. The
+// server index does not follow symbolic links, so compare the resolved targets
+// to decide whether the query names an outside directory.
+async function escapesLocation(directory: string, location: string): Promise<boolean> {
+  try {
+    const [target, root] = await Promise.all([fs.realpath(directory), fs.realpath(location)])
+    const relative = path.relative(root, target)
+    if (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)) {
+      return false
+    }
+    return (await fs.stat(directory)).isDirectory()
+  } catch {
+    return false
+  }
+}
+
 // The `@` picker calls `file.find` with a query that never leaves the current
-// location. A query that starts with `~`, an absolute path, or a `..` segment
-// names a directory outside the location, so list that directory instead.
-function outsideSearch(query: string, location: string): OutsideSearch | undefined {
+// location. A query that starts with `~`, an absolute path, a `..` segment, or
+// a symbolic link that points outside the location names a directory outside
+// the location, so list that directory instead.
+async function outsideSearch(query: string, location: string): Promise<OutsideSearch | undefined> {
   const normalized = query.replaceAll("\\", "/")
   const outside =
     query === "~" ||
     normalized.startsWith("~/") ||
     path.isAbsolute(query) ||
     normalized.split("/").includes("..")
-  if (!outside) {
-    return
-  }
 
   const home = os.homedir()
   const fromHome = normalized === "~" || normalized.startsWith("~/")
@@ -44,10 +59,11 @@ function outsideSearch(query: string, location: string): OutsideSearch | undefin
   const slash = rest.lastIndexOf("/")
   const head = slash === -1 ? "" : rest.slice(0, slash + 1)
   const tail = rest.slice(slash + 1)
-  if (tail === "" || tail === "..") {
-    return { directory: path.resolve(base, rest), fragment: "" }
+  const directory = tail === "" || tail === ".." ? path.resolve(base, rest) : path.resolve(base, head)
+  if (!outside && (slash === -1 || !(await escapesLocation(directory, location)))) {
+    return
   }
-  return { directory: path.resolve(base, head), fragment: tail }
+  return { directory, fragment: tail === "" || tail === ".." ? "" : tail }
 }
 
 // Matches a fragment against an entry name. A match must contain the fragment
@@ -128,7 +144,7 @@ export default Plugin.define({
       if (location === undefined) {
         return original(input, options)
       }
-      const search = outsideSearch(input.query, location)
+      const search = await outsideSearch(input.query, location)
       if (search === undefined) {
         return original(input, options)
       }
