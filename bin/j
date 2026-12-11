@@ -19,6 +19,9 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND"' ERR
 # /   --names-local    Print only the project command names.
 # /   --names-default  Print only the default command names.
 # /   --print-dir      Print the project command directory.
+# /   --print-root     Print the main repository root.
+# /   --print-worktree Print the project root that holds the current
+# /                    directory.
 # /   --help, -h       Show this help.
 # /
 # / A command with `-h` or `--help` before its other arguments prints the
@@ -91,17 +94,87 @@ if [ ! -d "$devel_dir" ]; then
 fi
 devel_real_dir="$(cd -- "$devel_dir" && pwd -P)"
 
-if ! current_root="$(
-    git rev-parse --path-format=absolute --show-toplevel 2> /dev/null
-)"; then
+# Print the physical path of the project root that holds the current
+# directory. The first directory with a `.git` entry is the root. This reads
+# no Git configuration, so a writable `.git/config` cannot redirect it.
+find_project_root() {
+    local directory
+    directory="$(pwd -P)"
+    while :; do
+        if [ -e "$directory/.git" ] || [ -L "$directory/.git" ]; then
+            printf '%s\n' "$directory"
+            return 0
+        fi
+        if [ "$directory" = "/" ]; then
+            return 1
+        fi
+        directory="$(dirname -- "$directory")"
+    done
+}
+
+# Print the main repository of the project at `$1`. A `.git` directory names
+# the main repository itself. A `.git` file must name the Git directory of a
+# linked worktree, `<main>/.git/worktrees/<name>`, before this prints `<main>`.
+# This reads no Git configuration, so a crafted `.git` file cannot name an
+# arbitrary directory.
+find_main_repository() {
+    local project_root="$1"
+    local git_entry="$project_root/.git"
+    local line
+    local git_dir
+    local worktrees_dir
+    local common_dir
+    local main_root
+
+    if [ -d "$git_entry" ]; then
+        printf '%s\n' "$project_root"
+        return 0
+    fi
+    [ -f "$git_entry" ] || return 1
+
+    IFS= read -r line < "$git_entry" || return 1
+    case "$line" in
+        "gitdir: "*) git_dir="${line#gitdir: }" ;;
+        *) return 1 ;;
+    esac
+    case "$git_dir" in
+        /*) ;;
+        *) git_dir="$project_root/$git_dir" ;;
+    esac
+    if [ ! -d "$git_dir" ]; then
+        return 1
+    fi
+    if ! git_dir="$(cd -- "$git_dir" && pwd -P)"; then
+        return 1
+    fi
+
+    worktrees_dir="$(dirname -- "$git_dir")"
+    common_dir="$(dirname -- "$worktrees_dir")"
+    main_root="$(dirname -- "$common_dir")"
+    if [ "$(basename -- "$worktrees_dir")" != "worktrees" ] \
+        || [ "$(basename -- "$common_dir")" != ".git" ]; then
+        return 1
+    fi
+    if [ ! -e "$main_root/.git" ]; then
+        return 1
+    fi
+    case "$main_root/" in
+        "$project_root"/*) return 1 ;;
+    esac
+    if ! git -C "$main_root" worktree list --porcelain 2> /dev/null \
+        | grep -Fx "worktree $project_root" > /dev/null; then
+        return 1
+    fi
+
+    printf '%s\n' "$main_root"
+}
+
+if ! current_root="$(find_project_root)"; then
     die "not inside a git repository"
 fi
-if ! common_dir="$(
-    git rev-parse --path-format=absolute --git-common-dir 2> /dev/null
-)"; then
+if ! main_root="$(find_main_repository "$current_root")"; then
     die "cannot find the main repository"
 fi
-main_root="$(dirname -- "$common_dir")"
 
 config_json="$("$jc" raw)" || exit $?
 
@@ -195,6 +268,14 @@ while [ "$#" -gt 0 ]; do
             mode="print-dir"
             shift
             ;;
+        --print-root)
+            mode="print-root"
+            shift
+            ;;
+        --print-worktree)
+            mode="print-worktree"
+            shift
+            ;;
         --help | -h)
             show_help
             exit 0
@@ -250,7 +331,7 @@ list_project_and_default() {
 
 case "$mode" in
     list | list-local | list-default | names | names-local | \
-        names-default | print-dir)
+        names-default | print-dir | print-root | print-worktree)
         if [ "$#" -gt 0 ]; then
             die "the listing options take no command"
         fi
@@ -287,6 +368,14 @@ case "$mode" in
         ;;
     print-dir)
         printf '%s\n' "$project_bin_dir"
+        exit 0
+        ;;
+    print-root)
+        printf '%s\n' "$main_root"
+        exit 0
+        ;;
+    print-worktree)
+        printf '%s\n' "$current_root"
         exit 0
         ;;
 esac

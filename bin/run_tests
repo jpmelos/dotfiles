@@ -10,6 +10,13 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 #/ The command runs `j tests` in the project that holds the current directory.
 #/ It is the host side of the `run_tests` task of the host task daemon.
 
-cd "$(git rev-parse --show-toplevel)"
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-"$script_dir/j" tests "$@"
+j="$script_dir/j"
+
+if ! project_root="$("$j" --print-worktree)"; then
+    exit 1
+fi
+# Pin the work tree, so a writable `.git/config` cannot redirect the Git
+# commands that the tests command runs.
+export GIT_WORK_TREE="$project_root"
+"$j" tests "$@"

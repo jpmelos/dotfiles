@@ -60,16 +60,12 @@ case "$prompt" in
     *) usage_error "the prompt is empty." ;;
 esac
 
-if ! git_common_dir="$(
-    git rev-parse --path-format=absolute --git-common-dir 2> /dev/null
-)"; then
-    echo "Error: not inside a git repository." >&2
-    exit 1
-fi
-main_repo_dir="$(dirname "$git_common_dir")"
-
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 j="$script_dir/j"
+
+if ! main_repo_dir="$("$j" --print-root)"; then
+    exit 1
+fi
 
 status=0
 if [ "$base_is_set" = true ]; then

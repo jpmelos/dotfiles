@@ -2,11 +2,18 @@
 set -euo pipefail
 trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 
-if ! project_root="$(git rev-parse --show-toplevel 2> /dev/null)"; then
-    echo "Error: not inside a git repository." >&2
-    exit 1
-fi
-cd "$project_root"
+project_root="$(pwd -P)"
+while [ ! -e "$project_root/.git" ] && [ ! -L "$project_root/.git" ]; do
+    if [ "$project_root" = "/" ]; then
+        echo "Error: not inside a git repository." >&2
+        exit 1
+    fi
+    project_root="$(dirname -- "$project_root")"
+done
+cd -- "$project_root"
+# Pin the work tree, so a writable `.git/config` cannot redirect the Git
+# commands that `pre-commit` runs.
+export GIT_WORK_TREE="$project_root"
 
 #/ Lint the project.
 #/
