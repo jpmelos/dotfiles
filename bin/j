@@ -1,0 +1,341 @@
+#!/usr/bin/env bash
+set -euo pipefail
+trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND"' ERR
+
+# / Run a project `jpenv-bin` command, or a default one.
+# /
+# / Usage:
+# /   j [--default] [options]
+# /   j [--default] <command> [arguments...]
+# / Options:
+# /   --default        Use the default command even when the project has one
+# /                    with the same name. With no command, list the default
+# /                    commands.
+# /   --list           List the project and default commands.
+# /   --list-local     List only the project commands.
+# /   --list-default   List only the default commands.
+# /   --names          Print the project and default command names, one per
+# /                    line. Used by the completion.
+# /   --names-local    Print only the project command names.
+# /   --names-default  Print only the default command names.
+# /   --print-dir      Print the project command directory.
+# /   --help, -h       Show this help.
+# /
+# / A command with `-h` or `--help` before its other arguments prints the
+# / help text from the `#/` comments of the command file.
+# /
+# / The project commands live in
+# / `~/devel/<profile>/jpenv-bin/<project>`. The project is the main
+# / repository of the current directory, so a worktree shares the commands of
+# / its main repository. The command runs with the current worktree root as
+# / its working directory.
+# /
+# / The default commands live in `JPENV_BIN_DEFAULT_DIR`, or in
+# / `~/devel/dotfiles/jpenv-bin-default` when the variable is not set.
+# /
+# / The profile is the first component below `~/devel` when that component is
+# / a key of `opencode.profiles` in `~/config.json`. A project directly below
+# / `~/devel` uses the default profile.
+
+die() {
+    echo "Error: $*" >&2
+    exit 1
+}
+
+show_help() {
+    while IFS= read -r line; do
+        case "$line" in
+            "# /") printf '\n' ;;
+            "# / "*) printf '%s\n' "${line#\# / }" ;;
+        esac
+    done < "$0"
+}
+
+show_command_help() {
+    local command_path="$1"
+    local found=false
+    local text
+    while IFS= read -r line; do
+        case "$line" in
+            "#/")
+                found=true
+                printf '\n'
+                ;;
+            "#/"*)
+                found=true
+                text="${line#\#/}"
+                text="${text# }"
+                printf '%s\n' "$text"
+                ;;
+            *)
+                if [ "$found" = true ]; then
+                    return 0
+                fi
+                ;;
+        esac
+    done < "$command_path"
+}
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+jc="$script_dir/jc"
+j_list_commands="$script_dir/j_list_commands"
+
+devel_dir="${JPENV_DEVEL_DIR:-$HOME/devel}"
+default_bin_dir="${JPENV_BIN_DEFAULT_DIR:-}"
+if [ -z "$default_bin_dir" ]; then
+    default_bin_dir="$devel_dir/dotfiles/jpenv-bin-default"
+fi
+
+if [ ! -d "$devel_dir" ]; then
+    die "the devel directory does not exist: $devel_dir"
+fi
+devel_real_dir="$(cd -- "$devel_dir" && pwd -P)"
+
+if ! current_root="$(
+    git rev-parse --path-format=absolute --show-toplevel 2> /dev/null
+)"; then
+    die "not inside a git repository"
+fi
+if ! common_dir="$(
+    git rev-parse --path-format=absolute --git-common-dir 2> /dev/null
+)"; then
+    die "cannot find the main repository"
+fi
+main_root="$(dirname -- "$common_dir")"
+
+config_json="$("$jc" raw)" || exit $?
+
+if ! profile_info="$(
+    printf '%s' "$config_json" | python3 -c '
+import json
+import os
+import sys
+
+config = json.load(sys.stdin)
+devel = os.path.realpath(sys.argv[1])
+main = os.path.realpath(sys.argv[2])
+
+profiles = config.get("opencode", {}).get("profiles")
+if not isinstance(profiles, dict):
+    sys.exit("Error: ~/config.json has no opencode.profiles object")
+
+defaults = [
+    name
+    for name, profile in profiles.items()
+    if isinstance(profile, dict) and profile.get("default") is True
+]
+if len(defaults) != 1:
+    sys.exit("Error: ~/config.json must mark exactly one default profile")
+
+default = defaults[0]
+parent = os.path.dirname(main)
+if parent == devel:
+    profile = default
+elif (
+    os.path.dirname(parent) == devel
+    and os.path.basename(parent) in profiles
+):
+    profile = os.path.basename(parent)
+else:
+    sys.exit(
+        f"Error: {main} must be directly under {devel} "
+        "or under a profile directory"
+    )
+
+print(profile)
+print(os.path.basename(main))
+' "$devel_real_dir" "$main_root"
+)"; then
+    exit 1
+fi
+
+mapfile -t profile_lines <<< "$profile_info"
+profile="${profile_lines[0]:-}"
+project="${profile_lines[1]:-}"
+if [ -z "$profile" ] || [ -z "$project" ]; then
+    die "cannot determine the profile and project"
+fi
+
+project_bin_dir="$devel_real_dir/$profile/jpenv-bin/$project"
+
+default_only=false
+mode="run"
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --default)
+            default_only=true
+            shift
+            ;;
+        --list)
+            mode="list"
+            shift
+            ;;
+        --list-local)
+            mode="list-local"
+            shift
+            ;;
+        --list-default)
+            mode="list-default"
+            shift
+            ;;
+        --names)
+            mode="names"
+            shift
+            ;;
+        --names-local)
+            mode="names-local"
+            shift
+            ;;
+        --names-default)
+            mode="names-default"
+            shift
+            ;;
+        --print-dir)
+            mode="print-dir"
+            shift
+            ;;
+        --help | -h)
+            show_help
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            die "unknown option: $1"
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [ "$default_only" = true ]; then
+    case "$mode" in
+        list) mode="list-default" ;;
+        names) mode="names-default" ;;
+    esac
+fi
+
+list_names() {
+    local directory="$1"
+    [ -d "$directory" ] || return 0
+    local path
+    for path in "$directory"/*; do
+        [ -f "$path" ] || continue
+        basename -- "$path"
+    done
+}
+
+list_project() {
+    "$j_list_commands" "$project_bin_dir" ""
+}
+
+list_default() {
+    "$j_list_commands" "$default_bin_dir" ""
+}
+
+list_project_and_default() {
+    local -a local_names=()
+    if [ -d "$project_bin_dir" ]; then
+        mapfile -t local_names < <(list_names "$project_bin_dir")
+    fi
+    if [ -d "$project_bin_dir" ]; then
+        "$j_list_commands" "$project_bin_dir" ""
+    fi
+    "$j_list_commands" "$default_bin_dir" " (default)" "${local_names[@]}"
+}
+
+case "$mode" in
+    list | list-local | list-default | names | names-local | \
+        names-default | print-dir)
+        if [ "$#" -gt 0 ]; then
+            die "the listing options take no command"
+        fi
+        ;;
+esac
+
+case "$mode" in
+    list)
+        list_project_and_default
+        exit 0
+        ;;
+    list-local)
+        list_project
+        exit 0
+        ;;
+    list-default)
+        list_default
+        exit 0
+        ;;
+    names)
+        {
+            list_names "$project_bin_dir"
+            list_names "$default_bin_dir"
+        } | sort -u
+        exit 0
+        ;;
+    names-local)
+        list_names "$project_bin_dir"
+        exit 0
+        ;;
+    names-default)
+        list_names "$default_bin_dir"
+        exit 0
+        ;;
+    print-dir)
+        printf '%s\n' "$project_bin_dir"
+        exit 0
+        ;;
+esac
+
+if [ "$#" -eq 0 ]; then
+    if [ "$default_only" = true ]; then
+        if [ -z "$(list_default)" ]; then
+            die "no commands found in $default_bin_dir"
+        fi
+        list_default
+    else
+        if [ -z "$(list_project_and_default)" ]; then
+            die "no commands found in $project_bin_dir or $default_bin_dir"
+        fi
+        list_project_and_default
+    fi
+    exit 0
+fi
+
+command_name="$1"
+shift
+
+case "$command_name" in
+    "" | . | .. | */*)
+        die "invalid command name: $command_name"
+        ;;
+esac
+
+command_path="$project_bin_dir/$command_name"
+if [ "$default_only" = true ] || [ ! -f "$command_path" ]; then
+    command_path="$default_bin_dir/$command_name"
+fi
+
+if [ ! -f "$command_path" ]; then
+    if [ "$default_only" = true ]; then
+        die "command '$command_name' not found in $default_bin_dir"
+    fi
+    die "command '$command_name' not found in" \
+        "$project_bin_dir or $default_bin_dir"
+fi
+
+if [ "$#" -gt 0 ]; then
+    case "$1" in
+        -h | --help)
+            show_command_help "$command_path"
+            exit 0
+            ;;
+    esac
+fi
+
+cd -- "$current_root"
+exec "$command_path" "$@"

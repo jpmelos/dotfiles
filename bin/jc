@@ -11,6 +11,7 @@
 # /
 # / Usage: jc <fetch|save>
 # /        jc get <path>
+# /        jc raw
 # / Subcommands:
 # /   fetch       Copy the note to `~/config.json`. When the file exists and
 # /               is different, show the diff and ask before the overwrite.
@@ -19,6 +20,8 @@
 # /               different, show the diff and ask before the update. The
 # /               file must exist.
 # /   get <path>  Print the value at `path` in `~/config.json`. See `Values`.
+# /   raw         Print `~/config.json` as it is, without resolving any
+# /               `op://` refs.
 # / Options:
 # /   --help, -h  Show this help
 # /
@@ -40,23 +43,23 @@
 # /   When a string value starts with `op://`, `get` resolves it with
 # /   `op read` and returns the resolved text. Lists and objects resolve
 # /   recursively. A failed resolve is an error. Values without the prefix
-# /   pass through as clear text.
+# /   pass through as clear text. `raw` never resolves a ref.
 # /
 # / Configuration file:
-# /   `get` reads `~/config.json` only when it is a regular file, not a link,
-# /   owned by you, with no group or other permissions, as with `chmod 600`.
-# /   The file must hold a JSON object.
+# /   `get` and `raw` read `~/config.json` only when it is a regular file,
+# /   not a link, owned by you, with no group or other permissions, as with
+# /   `chmod 600`. The file must hold a JSON object.
 # /
 # / Exit status:
-# /   0  Success. For `get`, the value is on stdout.
+# /   0  Success. For `get` and `raw`, the value or text is on stdout.
 # /   1  Error. The message is on stderr.
-# /   2  `get` only: `~/config.json` does not exist. A caller that treats the
-# /      file as optional can tell this case apart from an error.
+# /   2  `get` and `raw` only: `~/config.json` does not exist. A caller that
+# /      treats the file as optional can tell this case apart from an error.
 # /
 # / Requirements:
 # /   `fetch` and `save` need the 1Password CLI, `op`, with an active
 # /   session, and `diff`. `get` needs `op` only when the result holds
-# /   an `op://` ref.
+# /   an `op://` ref. `raw` needs no `op`.
 
 import errno
 import json
@@ -67,7 +70,7 @@ import sys
 import termios
 import tty
 
-USAGE = "Usage: jc <fetch|save>\n       jc get <path>"
+USAGE = "Usage: jc <fetch|save>\n       jc get <path>\n       jc raw"
 # The 1Password vault, item, and field that hold the configuration. The
 # vault is named so that accounts with several vaults find the item.
 VAULT_NAME = "Configuration"
@@ -112,7 +115,14 @@ def main():
         if len(arguments) != 2:
             die("`get` takes one path, such as `jc get opencode.profiles`.")
         return get_value(arguments[1])
-    die(f"Unknown subcommand '{subcommand}'. Use 'fetch', 'save', or 'get'.")
+    if subcommand == "raw":
+        if len(arguments) != 1:
+            die("`raw` takes no arguments.")
+        return raw_config()
+    die(
+        f"Unknown subcommand '{subcommand}'. "
+        "Use 'fetch', 'save', 'get', or 'raw'."
+    )
 
 
 def show_help():
@@ -336,9 +346,9 @@ def read_op_reference(ref):
 # -----------------------------------------------------------------------------
 
 
-def load_config():
-    # Returns the parsed configuration file, a `dict`. Exits with
-    # `MISSING_CONFIG_STATUS` when the file does not exist.
+def open_config():
+    # Opens and checks the configuration file, and returns the descriptor.
+    # Exits with `MISSING_CONFIG_STATUS` when the file does not exist.
     #
     # The file holds refs to secrets plus clear text config, so it must be a
     # regular file that belongs to the user who runs this script, with no
@@ -382,7 +392,12 @@ def load_config():
             f"{file_mode:o}, expected no "
             f"group or other access, as with `chmod {CONFIG_MODE:o}`"
         )
+    return descriptor
 
+
+def load_config():
+    # Returns the parsed configuration file, a `dict`.
+    descriptor = open_config()
     try:
         with os.fdopen(descriptor, "rb") as handle:
             config = json.load(handle)
@@ -393,6 +408,21 @@ def load_config():
     if not isinstance(config, dict):
         die(f"{CONFIG_DISPLAY_PATH} is not a JSON object")
     return config
+
+
+def raw_config():
+    # Prints the configuration file exactly as it is, without resolving any
+    # `op://` refs.
+    descriptor = open_config()
+    try:
+        with os.fdopen(
+            descriptor, "r", encoding="utf-8", newline=""
+        ) as handle:
+            text = handle.read()
+    except (OSError, UnicodeDecodeError) as error:
+        die(f"Cannot read {CONFIG_DISPLAY_PATH}: {error}")
+    sys.stdout.write(text)
+    return 0
 
 
 def read_config():

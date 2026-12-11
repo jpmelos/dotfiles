@@ -5,9 +5,12 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 #/ Run the linter of the project on the host.
 #/
 #/ Usage:
-#/   ai_lint [arguments...]
+#/   ai_lint [-h] [arguments...]
 #/
 #/ The command sends a `run_linters` task to the host task daemon and prints
 #/ the output of the task. The daemon runs `j lint` in the project root.
+#/
+#/ `-h` and `--help` print the help text of the project's `lint` command.
+#/ Every other argument goes to that command.
 
 ai_host_run_command --timeout 3600 -- run_linters "$@"

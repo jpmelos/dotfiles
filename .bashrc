@@ -125,6 +125,17 @@ alias py='python3'
 alias py3='python3'
 alias python='python3'
 
+# Normalize `open` across Linux, macOS, and Windows.
+# This keeps interactive `open` calls cross-platform.
+if [ "$(uname -s)" != "Darwin" ]; then
+    if grep -q Microsoft /proc/version; then
+        # Ubuntu on Windows using the Linux subsystem
+        alias open='explorer.exe'
+    else
+        alias open='xdg-open'
+    fi
+fi
+
 #####################################
 #                                   #
 #    git aliases and completions    #
@@ -282,306 +293,21 @@ __git_complete gwa git_worktree
 alias gy='g y'
 __git_complete gy git_cherry_pick
 
-###################
-#                 #
-#    Functions    #
-#                 #
-###################
-
-# Normalize `open` across Linux, macOS, and Windows.
-# This keeps interactive `open` calls cross-platform.
-if [ "$(uname -s)" != "Darwin" ]; then
-    if grep -q Microsoft /proc/version; then
-        # Ubuntu on Windows using the Linux subsystem
-        alias open='explorer.exe'
-    else
-        alias open='xdg-open'
-    fi
-fi
-
-# Commands that `j` falls back to when the project has no `jpenv-bin` command
-# with the requested name. The variable is exported so that `j` finds the same
-# default in the host task commands.
-JPENV_BIN_DEFAULT_DIR="$HOME/devel/dotfiles/jpenv-bin-default"
-export JPENV_BIN_DEFAULT_DIR
-
-# Run a `jpenv-bin` command of the project, or a default one when the project
-# has none with that name. With `--default` before the command name, skip the
-# project and run the default command even when the project has one with that
-# name. The command is executed directly, so it must be executable. With no
-# command name, list the available commands.
-j() {
-    local local_bin_dir="./jpenv-bin"
-    local default_bin_dir="$JPENV_BIN_DEFAULT_DIR"
-
-    local default_only=false
-    if [ "${1:-}" = "--default" ]; then
-        default_only=true
-        shift
-    fi
-
-    if [ $# -eq 0 ]; then
-        local -a local_names=()
-        if [ "$default_only" = false ] && [ -d "$local_bin_dir" ]; then
-            mapfile -t local_names < <(
-                find -L "$local_bin_dir" \
-                    -mindepth 1 -maxdepth 1 \
-                    -type f -exec \
-                    basename {} \
-                    \;
-            )
-        fi
-
-        local listing
-        listing="$(
-            if [ "$default_only" = false ]; then
-                j_list_commands "$local_bin_dir" ""
-            fi
-            # A local command with the same name shadows the default one.
-            j_list_commands "$default_bin_dir" " (default)" "${local_names[@]}"
-        )"
-        if [ -z "$listing" ]; then
-            if [ "$default_only" = true ]; then
-                echo "No commands found in $default_bin_dir" >&2
-            else
-                echo "No commands found in $local_bin_dir" \
-                    "or $default_bin_dir" >&2
-            fi
-            return 1
-        fi
-        echo "$listing"
-        return
-    fi
-
-    local command_name="$1"
-    shift
-
-    local command_path="$local_bin_dir/$command_name"
-    if [ "$default_only" = true ] || [ ! -f "$command_path" ]; then
-        command_path="$default_bin_dir/$command_name"
-    fi
-
-    if [ ! -f "$command_path" ]; then
-        if [ "$default_only" = true ]; then
-            echo "Error: Command '${command_name}'" \
-                "not found in $default_bin_dir" >&2
-        else
-            echo "Error: Command '${command_name}'" \
-                "not found in $local_bin_dir" \
-                "or $default_bin_dir" >&2
-        fi
-        return 1
-    fi
-
-    if grep -qxF "#: j-execute" "$command_path"; then
-        local should_source=false
-        local source_content=""
-
-        while IFS= read -r line; do
-            echo "$line"
-            if [ "$line" = "/j-execute" ]; then
-                should_source=true
-            elif [ "$should_source" = true ]; then
-                source_content+="$line"$'\n'
-            fi
-        done < <("$command_path" "$@")
-
-        if [ "$should_source" = true ] && [ -n "$source_content" ]; then
-            echo ""
-            echo "==== j-executing ===="
-            echo ""
-            eval "$source_content"
-        fi
-
-        return
-    fi
-
-    "$command_path" "$@"
-}
-
-# The host task commands run in a child Bash process, so the function must be
-# exported for them to call it.
-export -f j
+##################
+#                #
+#    Projects    #
+#                #
+##################
 
 # Run a default `jpenv-bin` command, even when the project has one with the
 # same name.
 alias jd='j --default'
 
-je() {
-    local local_bin_dir="./jpenv-bin"
-    if [ ! -d "$local_bin_dir" ]; then
-        echo "Local binaries directory not found" >&2
-        return 1
-    fi
-
-    if [ $# -eq 0 ]; then
-        local listing
-        listing="$(j_list_commands "$local_bin_dir" "")"
-        if [ -z "$listing" ]; then
-            echo "No commands found in $local_bin_dir" >&2
-            return 1
-        fi
-        echo "$listing"
-        return
-    fi
-
-    local command_name="$1"
-    shift
-
-    local command_path="$local_bin_dir/$command_name"
-
-    if [ ! -f "$command_path" ]; then
-        echo "Command '${command_name}' not found."
-        read -p "Create new command from template? [y/N] " -n 1 -r
-        echo
-        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-            return 1
-        fi
-        echo "Creating from template..."
-        cat > "$command_path" << 'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND"' ERR
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
-
-#/ Documentation goes here.
-
-# If this script needs to eval bash script at the end, add the following marker
-# somewhere in the file in a line by itself:
-# `#: j-execute`
-# Then, output `/j-execute` in a line by itself to `stdout`, and finally outout
-# the bash commands that need to be eval'd.
-
-echo "Hello, world!"
-EOF
-        chmod +x "$command_path"
-        echo "Created $command_path"
-    fi
-
-    $EDITOR "$command_path" "$@"
-}
-
-# List branches with worktrees, without the main repository.
-# Used to complete `j worktree rm`.
-_j_worktree_branches() {
-    local common_dir main_dir
-    common_dir="$(git rev-parse --path-format=absolute --git-common-dir \
-        2> /dev/null)" || return 0
-    main_dir="$(dirname "$common_dir")"
-    git worktree list --porcelain 2> /dev/null | awk -v main="$main_dir" '
-        /^worktree / {
-            if (path != "" && branch != "" && path != main) {
-                print branch
-            }
-            path = substr($0, 10)
-            branch = ""
-            next
-        }
-        /^branch refs\/heads\// {
-            branch = substr($0, length("branch refs/heads/") + 1)
-        }
-        END {
-            if (path != "" && branch != "" && path != main) {
-                print branch
-            }
-        }
-    '
-}
-
-_j_completion() {
-    local cur="${COMP_WORDS[COMP_CWORD]}"
-    local jpenv_bin_dir="./jpenv-bin"
-
-    local -a command_dirs=("$jpenv_bin_dir")
-    # Only `j` falls back to the default commands.
-    if [ "$1" = "j" ]; then
-        command_dirs+=("$JPENV_BIN_DEFAULT_DIR")
-    fi
-
-    # The position of the command name. With `j --default`, the flag takes
-    # the first position and only the default commands apply. `jd` stands for
-    # `j --default`, so only the default commands apply there too.
-    local command_position=1
-    local -a extra_words=()
-    if [ "$1" = "jd" ]; then
-        command_dirs=("$JPENV_BIN_DEFAULT_DIR")
-    elif [ "$1" = "j" ]; then
-        if [ "${COMP_WORDS[1]:-}" = "--default" ]; then
-            command_position=2
-            command_dirs=("$JPENV_BIN_DEFAULT_DIR")
-        else
-            extra_words=("--default")
-        fi
-    fi
-
-    # Complete `worktree` subcommands and `worktree rm` branches.
-    # `je` edits local commands, so it keeps the filename fallback below.
-    if [ "$1" = "j" ] || [ "$1" = "jd" ]; then
-        if [ "${COMP_CWORD}" -gt "$command_position" ]; then
-            local worktree_command="${COMP_WORDS[$command_position]:-}"
-            if [ "$worktree_command" = "worktree" ]; then
-                local subcommand_position=$((command_position + 1))
-                if [ "${COMP_CWORD}" \
-                    -eq "$subcommand_position" ]; then
-                    mapfile -t COMPREPLY < <(compgen -W "new rm ls" -- "$cur")
-                    return 0
-                fi
-                local subcommand="${COMP_WORDS[$subcommand_position]:-}"
-                if [ "$subcommand" = "rm" ]; then
-                    if [ "${COMP_CWORD}" \
-                        -eq $((subcommand_position + 1)) ]; then
-                        local -a branches=()
-                        mapfile -t branches < <(_j_worktree_branches)
-                        if [ "${#branches[@]}" -gt 0 ]; then
-                            mapfile -t COMPREPLY < <(compgen -W \
-                                "${branches[*]}" -- "$cur")
-                        else
-                            COMPREPLY=()
-                        fi
-                        return 0
-                    fi
-                    COMPREPLY=()
-                    return 0
-                fi
-                if [ "$subcommand" = "ls" ]; then
-                    COMPREPLY=()
-                    return 0
-                fi
-            fi
-        fi
-    fi
-
-    local -a commands=()
-    if [ "${COMP_CWORD}" -eq "$command_position" ]; then
-        mapfile -t commands < <(
-            for command_dir in "${command_dirs[@]}"; do
-                [ -d "$command_dir" ] || continue
-                find -L "$command_dir" -mindepth 1 -maxdepth 1 -type f -exec \
-                    basename {} \
-                    \;
-            done | sort -u
-        )
-        commands+=("${extra_words[@]}")
-    fi
-
-    if [ "${#commands[@]}" -gt 0 ]; then
-        mapfile -t COMPREPLY < <(compgen -W "${commands[*]}" -- "$cur")
-    else
-        COMPREPLY=()
-        compopt -o filenames
-        mapfile -t COMPREPLY < <(compgen -f -- "$cur")
-    fi
-}
-
-complete -F _j_completion j
-complete -F _j_completion jd
-complete -F _j_completion je
-
-#########################################
-#                                       #
-#    Project navigation with ~/devel    #
-#                                       #
-#########################################
+# The completion lives in `bash_imports/j.bash`, so the profile and project
+# rules stay in `bin/j`.
+if [ -f ~/devel/dotfiles/bash_imports/j.bash ]; then
+    source ~/devel/dotfiles/bash_imports/j.bash
+fi
 
 # Print the projects under a root directory, one relative path per line. A
 # directory is a project when it holds a `.git` entry. The scan does not

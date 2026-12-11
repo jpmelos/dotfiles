@@ -11,4 +11,5 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 #/ It is the host side of the `run_tests` task of the host task daemon.
 
 cd "$(git rev-parse --show-toplevel)"
-j tests "$@"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+"$script_dir/j" tests "$@"

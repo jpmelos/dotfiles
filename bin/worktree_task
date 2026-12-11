@@ -8,11 +8,11 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 #/   worktree_task [--base <ref>] <branch> <prompt>
 #/
 #/ The command finds the main repository of the current folder and creates
-#/ the worktree with the `jpenv-bin/worktree` command of the project, or with
-#/ the default `worktree` command when the project has none. Then it opens a
-#/ window in the single tmux session, with a shell on the left and a shell on
-#/ the right, both in the worktree. It types `oc` with the prompt into the
-#/ left shell. The command never starts a tmux server and never takes the
+#/ the worktree with `j worktree new`. The `j` command uses the project's
+#/ script in its profile directory, or the default `worktree` command. Then it
+#/ opens a window in the single tmux session, with a shell on the left and a
+#/ shell on the right, both in the worktree. It types `oc` with the prompt into
+#/ the left shell. The command never starts a tmux server and never takes the
 #/ focus.
 
 usage_error() {
@@ -68,33 +68,17 @@ if ! git_common_dir="$(
 fi
 main_repo_dir="$(dirname "$git_common_dir")"
 
-worktree_command="$main_repo_dir/jpenv-bin/worktree"
-if [ -e "$worktree_command" ] || [ -L "$worktree_command" ]; then
-    if [ ! -f "$worktree_command" ] || [ ! -x "$worktree_command" ]; then
-        echo "Error: $worktree_command is not an executable file." >&2
-        exit 1
-    fi
-else
-    default_bin_dir="${JPENV_BIN_DEFAULT_DIR:-}"
-    if [ -z "$default_bin_dir" ]; then
-        default_bin_dir="$HOME/devel/dotfiles/jpenv-bin-default"
-    fi
-    worktree_command="$default_bin_dir/worktree"
-    if [ ! -f "$worktree_command" ] || [ ! -x "$worktree_command" ]; then
-        echo "Error: no executable worktree command at" \
-            "$worktree_command." >&2
-        exit 1
-    fi
-fi
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+j="$script_dir/j"
 
 status=0
 if [ "$base_is_set" = true ]; then
     ( cd "$main_repo_dir" \
-        && "$worktree_command" new --base "$base" "$branch_name" ) \
+        && "$j" worktree new --base "$base" "$branch_name" ) \
         || status=$?
 else
     ( cd "$main_repo_dir" \
-        && "$worktree_command" new "$branch_name" ) || status=$?
+        && "$j" worktree new "$branch_name" ) || status=$?
 fi
 if [ "$status" -ne 0 ]; then
     exit "$status"

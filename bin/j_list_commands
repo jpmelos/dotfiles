@@ -4,8 +4,8 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 
 # Print the name of each regular file in the directory, followed by the
 # documentation block that its `#/` lines hold. Skip files whose names are in
-# the remaining arguments. Used by the `j` and `je` shell functions to list
-# `jpenv-bin` commands.
+# the remaining arguments. Used by `bin/j` and `bin/je` to list `jpenv-bin`
+# commands.
 #
 # Usage: j_list_commands <bin-dir> <suffix> [skip-name...]
 

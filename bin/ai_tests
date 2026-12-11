@@ -5,9 +5,12 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 #/ Run the tests of the project on the host.
 #/
 #/ Usage:
-#/   ai_tests [arguments...]
+#/   ai_tests [-h] [arguments...]
 #/
 #/ The command sends a `run_tests` task to the host task daemon and prints the
 #/ output of the task. The daemon runs `j tests` in the project root.
+#/
+#/ `-h` and `--help` print the help text of the project's `tests` command.
+#/ Every other argument goes to that command.
 
 ai_host_run_command --timeout 3600 -- run_tests "$@"

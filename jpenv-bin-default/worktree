@@ -2,8 +2,6 @@
 set -euo pipefail
 trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 
-#: j-execute
-
 #/ Manage git worktrees of the repository that holds the current directory.
 #/
 #/ Worktrees live next to the main repository, in a directory named after it
@@ -15,7 +13,7 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 #/
 #/ Subcommands:
 #/   new [--base <ref>] <branch>
-#/                       Create a worktree for the branch and move into it.
+#/                       Create a worktree for the branch.
 #/                       A branch that exists only on `origin` is tracked,
 #/                       and the command stops when `origin` cannot be
 #/                       checked.
@@ -23,10 +21,10 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 #/                       base. `--base` sets the start point of a new branch:
 #/                       a local ref, or a branch that exists on `origin`.
 #/                       The default is the local main branch. When the
-#/                       worktree already exists, only move into it.
+#/                       worktree already exists, only print its path.
 #/   rm [<branch>]       Remove the worktree (the current worktree when no
 #/                       argument is given), even when it has uncommitted
-#/                       changes, then move into the main repository. The
+#/                       changes, then print the main repository path. The
 #/                       branch is kept.
 #/   ls                  List all existing worktrees.
 
@@ -58,8 +56,7 @@ case "$subcommand" in
 
         if [ -e "$worktree_path" ]; then
             echo "Worktree already exists at: $worktree_path"
-            echo "/j-execute"
-            echo "cd $worktree_path"
+            echo "Run: cd $worktree_path"
             exit 0
         fi
 
@@ -105,8 +102,7 @@ case "$subcommand" in
         echo
         echo "Done! Worktree created at: $worktree_path"
 
-        echo "/j-execute"
-        echo "cd $worktree_path"
+        echo "Run: cd $worktree_path"
         ;;
     rm)
         branch_name="${2:-}"
@@ -138,8 +134,7 @@ case "$subcommand" in
         echo "Removing worktree: $worktree_path"
         git worktree remove --force "$worktree_path"
 
-        echo "/j-execute"
-        echo "cd $main_repo_dir"
+        echo "Run: cd $main_repo_dir"
         ;;
     ls)
         git worktree list
