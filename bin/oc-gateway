@@ -92,9 +92,10 @@
 # /            `--days 0`, delete every request log.
 # /   backup   Copy the SQLite database and the gateway files.
 # /
-# / The gateway publishes only `127.0.0.1:15000` for the admin UI. The LLM
-# / and MCP ports stay on the default Docker bridge. Basic auth protects the
-# / UI.
+# / The gateway publishes `127.0.0.1:15000` for the admin UI and
+# / `127.0.0.1:15001` for the API, so `mcp-status --profile` can probe the
+# / API from the host. Basic auth protects the UI, and a profile key
+# / protects the API.
 
 import base64
 import contextlib
@@ -141,6 +142,8 @@ GATEWAY_CONTAINER_PREFIX = "oc-gateway-"
 GATEWAY_PORT = 3000
 GATEWAY_UI_PORT = 15000
 GATEWAY_UI_URL = f"http://127.0.0.1:{GATEWAY_UI_PORT}"
+GATEWAY_API_PORT = 15001
+GATEWAY_API_URL = f"http://127.0.0.1:{GATEWAY_API_PORT}"
 CONFIG_HASH_LABEL = "oc_gateway_config_sha256"
 CONFIG_FILE_NAME = "config.yaml"
 DATABASE_FILE_NAME = "agentgateway.db"
@@ -3714,7 +3717,7 @@ def gateway_probe(paths, profile, server_name, path, protocol):
     return McpProbe(
         name=server_name,
         profiles=[profile],
-        url=f"http://{state.address}:{GATEWAY_PORT}{path}",
+        url=f"{GATEWAY_API_URL}{path}",
         header="Authorization",
         prefix="Bearer ",
         token=key,
@@ -4500,6 +4503,8 @@ def start_container(paths, config_hash):
         "bridge",
         "--publish",
         f"127.0.0.1:{GATEWAY_UI_PORT}:{GATEWAY_UI_PORT}",
+        "--publish",
+        f"127.0.0.1:{GATEWAY_API_PORT}:{GATEWAY_PORT}",
         "--label",
         f"{CONFIG_HASH_LABEL}={config_hash}",
         "--volume",
@@ -4679,6 +4684,7 @@ def command_status(arguments):
     print(f"Database: {size} bytes")
     print(f"Image: {state.image or 'none'}")
     print(f"UI: {GATEWAY_UI_URL}")
+    print(f"API: {GATEWAY_API_URL}")
     return 0
 
 
