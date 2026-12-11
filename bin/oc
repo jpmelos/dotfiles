@@ -309,11 +309,15 @@
 # /                      into the container with the value of the host. The
 # /                      rules of `env_map` apply. See `Configuration`.
 # /   RIPGREP_CONFIG_PATH
-# /                      The options file of ripgrep. Relayed when the
-# /                      file is under `~/devel` and outside of the hidden
-# /                      profile directories, where the container can
-# /                      read it. Otherwise the container does not get it,
-# /                      and a warning says so.
+# /                      The options file of ripgrep. When the directory
+# /                      where the container starts, or a directory above it
+# /                      up to `~/devel`, holds a `jpenv-ripgreprc` file,
+# /                      the container reads that file instead. Otherwise
+# /                      the launcher relays this variable when the file is
+# /                      under `~/devel` and outside of the hidden profile
+# /                      directories, where the container can read it.
+# /                      Otherwise the container does not get it, and a
+# /                      warning says so.
 # /   TZ                 The time zone of the container. Without it, the
 # /                      launcher reads the zone from `/etc/localtime` or
 # /                      `/etc/timezone`, and leaves it unset when neither
@@ -516,6 +520,9 @@ CONTAINER_SCRIPT_NAME = "jpenv-container.sh"
 # repository. The container sees it read-only when it is present, unless the
 # project is one of the dotfiles repositories.
 OVERLAY_DOTFILES_DIR_NAME = "dotfiles-overlay"
+# Name of the ripgrep options file that a project can hold. The container gets
+# its path in `RIPGREP_CONFIG_PATH` when the file exists.
+PROJECT_RIPGREP_CONFIG_NAME = "jpenv-ripgreprc"
 # Prefix of the host directory, right below `/tmp`, where the
 # `tmux_pane_state` and `tmux_pane_chime` scripts write and
 # `tmux_pane_state_sync` reads. The user name follows the prefix. See the
@@ -2711,7 +2718,9 @@ def build_run_command(harness_args, run_config):
         *auto_title_args(run_config.auto_title),
         *settings_args,
         *agent_binary_args(run_config.paths),
-        *ripgrep_config_args(run_config.paths, run_config.hidden_dirs),
+        *ripgrep_config_args(
+            run_config.paths, run_config.workdir, run_config.hidden_dirs
+        ),
         *timezone_args(),
         *git_config_args(home),
         *extra_volume_args(run_config),
@@ -3018,15 +3027,33 @@ def agent_binary_args(paths):
     return args
 
 
-def ripgrep_config_args(paths, hidden_dirs):
-    # Returns the `docker run` arguments that relay `RIPGREP_CONFIG_PATH`, the
-    # file that ripgrep reads its options from. The harness shells out to
-    # ripgrep for search. The container sees the host only through
-    # the `~/devel` mount, so a file elsewhere, or in a hidden directory, is
-    # not there, and ripgrep then prints an error on every call.
-    config_path = os.environ.get("RIPGREP_CONFIG_PATH", "")
-    if not config_path:
-        return []
+def project_ripgrep_config_path(paths, workdir):
+    # Returns the `jpenv-ripgreprc` file that applies to `workdir`, which is
+    # the file in `workdir` or in the nearest directory above it below
+    # `~/devel`, or `None` when no such directory holds one.
+    directory = workdir
+    while directory == paths.devel_dir or is_below(directory, paths.devel_dir):
+        config_path = os.path.join(directory, PROJECT_RIPGREP_CONFIG_NAME)
+        if os.path.isfile(config_path):
+            return config_path
+        if directory == paths.devel_dir:
+            break
+        directory = os.path.dirname(directory)
+    return None
+
+
+def ripgrep_config_args(paths, workdir, hidden_dirs):
+    # Returns the `docker run` arguments that set `RIPGREP_CONFIG_PATH`, the
+    # file that ripgrep reads its options from. A project file wins over the
+    # value of the variable on the host. The harness shells out to ripgrep
+    # for search. The container sees the host only through the `~/devel`
+    # mount, so a file elsewhere, or in a hidden directory, is not there, and
+    # ripgrep then prints an error on every call.
+    config_path = project_ripgrep_config_path(paths, workdir)
+    if config_path is None:
+        config_path = os.environ.get("RIPGREP_CONFIG_PATH", "")
+        if not config_path:
+            return []
     # A relative path or a doubled separator would fail the prefix test below,
     # and a relative path would name another file in the container, where the
     # working directory differs. The container gets the absolute path.
