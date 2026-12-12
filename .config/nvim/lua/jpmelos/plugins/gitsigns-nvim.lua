@@ -209,7 +209,6 @@ return {
             {
                 "BufEnter",
                 "BufWritePost",
-                "BufModifiedSet",
                 "VimEnter",
                 "ShellCmdPost",
             },
@@ -218,6 +217,11 @@ return {
                 callback = refresh_last_mode,
             }
         )
+        api.nvim_create_autocmd("OptionSet", {
+            group = group,
+            pattern = "modified",
+            callback = refresh_last_mode,
+        })
         api.nvim_create_autocmd("FocusGained", {
             group = group,
             callback = function()
