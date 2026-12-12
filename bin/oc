@@ -421,9 +421,10 @@
 # /   container path. Every profile uses that one directory, so a pane has
 # /   one state file. When the launcher runs inside tmux, the container also
 # /   gets the `TMUX_PANE` variable. The `plugins/tmux_pane_state.js` plugin
-# /   calls the `tmux_pane_running`, `tmux_pane_ready`, and
-# /   `tmux_pane_default` scripts to mark the pane that runs the agent, and
-# /   `tmux_pane_ready` requests the notification chime. The
+# /   calls the `tmux_pane_running`, `tmux_pane_waiting`, `tmux_pane_ready`,
+# /   and `tmux_pane_default` scripts to mark the pane that runs the agent.
+# /   `tmux_pane_waiting` marks a permission prompt that waits for an answer,
+# /   and `tmux_pane_ready` requests the notification chime. The
 # /   `tmux_pane_state_sync` script on the host picks both up. Outside tmux the
 # /   variable is absent, and these scripts do nothing. The plugin clears the
 # /   pane to `tmux_pane_default` when the session ends, and a launch clears a
