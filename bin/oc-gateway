@@ -1574,7 +1574,7 @@ def build_gateway(paths, opencode):
             "policies": {
                 "basicAuth": {
                     "mode": "strict",
-                    "htpasswd": {"file": "/run/oc-gateway/htpasswd"},
+                    "htpasswd": {"file": "/state/htpasswd"},
                     "realm": UI_REALM,
                 }
             },
@@ -4484,14 +4484,10 @@ def start_container(paths, config_hash):
         "--volume",
         f"{paths.state_dir}:/state",
         "--volume",
-        f"{paths.config_file}:/config/config.yaml:ro",
-        "--volume",
         f"{paths.secrets_dir}:/run/oc-secrets:ro",
-        "--volume",
-        (f"{paths.htpasswd_file}:/run/oc-gateway/htpasswd:ro"),
         image,
         "-f",
-        "/config/config.yaml",
+        "/state/config.yaml",
     ]
     result = subprocess.run(
         command,
