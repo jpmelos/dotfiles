@@ -174,13 +174,13 @@ the PR description, present an updated PR description.
 If a problem you find is already scheduled to be fixed by future work in the
 tracker (a follow-up issue, a later milestone, a later step in the project),
 still report it, but tag it as such. Add "\[Scheduled: <reference>\]" after the
-item number, where <reference> identifies the issue or milestone that covers
-the fix.
+item number and before the em-dash, where <reference> identifies the issue or
+milestone that covers the fix.
 
 If a problem you find existed before the current change and was not introduced
 by it, still report it, but tag it as such. Add "[Pre-existent]" after the item
-number. Both tags can apply to the same item. Do not use this tag in a review
-of files.
+number and before the em-dash. Both tags can apply to the same item. Do not use
+this tag in a review of files.
 
 ### PR title and description
 
@@ -198,31 +198,47 @@ Present all findings as review requests. Output comments for the change author.
 Do not post comments to a forge. Emit each comment as raw Markdown ready to
 copy. The user will paste each comment to the right location in the PR.
 
-Always include all three priority groups. Number feedback items C1..Cn, W1..Wn,
-S1..Sn. Start each group with a heading that includes the item count, for
-example `2 Critical issues`, `1 Warning`, or `3 Suggestions`. If a group has no
-findings, use `0` in the heading and explicitly state so (for example,
-`0 Critical issues. There are no critical findings.`):
+Always include all three priority groups:
 
 - Critical issues (must fix).
 - Warnings (should fix).
 - Suggestions (consider improving).
 
-For each review request:
+Number the items C1..Cn, W1..Wn, and S1..Sn. Start each group with a heading
+that holds only the item count and the class name. Use the singular for one
+item and the plural for more than one. For example:
 
-- Give the exact location first. Name the file path relative to the project
-  root. Add the line or line range where the comment belongs. For example, use
-  `src/main.rs:45` or `src/lib.rs:23-56`. If the problem is not in the code
-  (for example, the problem is in the PR description), mention it.
-- Write in plain prose for a human reader. Focus on behavior and functionality.
-  State what is wrong, what correct behavior looks like, and why it matters.
-  Where relevant, mention architecture, safety, performance, and security
-  concerns. Unless a term clarifies the change, avoid function names, variable
-  names, layer names, and database terms.
-- Keep each comment concise and complete in isolation. Use a few paragraphs.
-  Where possible, explain the problem first, then propose a solution.
-- Where it helps, include code. Add complete code when reasonable, or partial
-  snippets for inspiration.
+- `1 Critical Issue`
+- `2 Warnings`
+- `4 Suggestions`
+
+If a group has no findings, use `0` in the heading and state that explicitly.
+For example: `0 Critical Issues. There are no critical findings.`
+
+Every item must follow this format:
+
+1. Write the class tag and the item number, any tags if they exist for this
+   item, then an em-dash, then the exact location on the same line. For
+   example:
+   `S3 [Pre-existent] — packages/app/src/home/sessions/controller.tsx:231-233`
+2. Write one blank line, then the description.
+
+Name the file path in the location relative to the project root, and add the
+line or line range where the comment belongs. For example, use `src/main.rs:45`
+or `src/lib.rs:23-56`. If the problem is not in the code (for example, the
+problem is in the PR description), mention it.
+
+Write the description in plain prose for a human reader. Focus on behavior and
+functionality. State what is wrong, what correct behavior looks like, and why
+it matters. Where relevant, mention architecture, safety, performance, and
+security concerns. Unless a term clarifies the change, avoid function names,
+variable names, layer names, and database terms.
+
+Keep each comment concise and complete in isolation. Use a few paragraphs.
+Where possible, explain the problem first, then propose a solution.
+
+Where it helps, include code. Add complete code when reasonable, or partial
+snippets for inspiration.
 
 ## Constraints and target
 
