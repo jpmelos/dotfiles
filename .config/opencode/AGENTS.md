@@ -160,8 +160,11 @@
   - If the commands fail to run, report that you can't run the linters or
     tests.
 - Regarding `git`:
-  - Pass `--no-gpg-sign --no-verify` to `git commit` every time you create a
-    commit. The flags stop the commit signature and the commit checks.
+  - Do not create commits and do not stage changes during implementation work,
+    unless the user asks you to. Leave all the work unstaged.
+  - When the user asks you to create commits, pass `--no-gpg-sign --no-verify`
+    to `git commit` every time. The flags stop the commit signature and the
+    commit checks.
   - To continue a rebase that started with commit signing, run this command
     before `git -c commit.gpgsign=false rebase --continue`:
     ```
