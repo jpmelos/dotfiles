@@ -60,7 +60,9 @@
 # the expected YNAB balance at once. The chat gets the new
 # transactions and the ignored
 # account, one line each with the full payee, plus short confirmations,
-# one combined balance message, and a count of the transactions without a memo.
+# one combined balance message, and a count of the transactions without a memo
+# for the last 90 days. After the sync, the task marks every transaction
+# without a memo in those 90 days as not approved.
 
 NAME = "budget_sync"
 DESCRIPTION = (
@@ -134,13 +136,20 @@ PAGE_WAIT_SECONDS = 5
 DOWNLOAD_WAIT_SECONDS = 10
 # How many days back the task looks. The task ignores the transactions before
 # the start date, in the statements and in YNAB.
-HISTORY_DAYS = 30
+HISTORY_DAYS = 90
+# How many days back the task counts the transactions without a memo, and
+# marks them as not approved. The window starts that many days back from
+# today, without the fixed floor of the sync window.
+MEMO_WINDOW_DAYS = 90
 # How many days a decision row stays in `transactions.json`. Older rows go
 # away automatically on every run.
 DECISION_RETENTION_DAYS = 90
 # How many days apart the two ends of a transfer may appear. The task looks
 # for the other end in the same day and this many days before and after.
 TRANSFER_MATCH_DAYS = 7
+# How many days back the Questrade pending scan looks for uncleared transfer
+# legs.
+QUESTRADE_PENDING_DAYS = 90
 # The first date of the transactions to process.
 DEFAULT_FROM_DATE = datetime.date(2026, 10, 1)
 # The forms take dates as MM/DD/YYYY.
@@ -4442,10 +4451,13 @@ class YnabComparison:
     expected_keys_by_account: dict
     # For each account, the YNAB transactions by key, in API order.
     ynab_by_key_by_account: dict
-    # How many YNAB transactions in the period have no memo. After the
+    # How many YNAB transactions in the memo window have no memo. After the
     # changes, the second comparison already includes the transactions that
     # the current run added.
     ynab_without_memo_count: int = 0
+    # The YNAB transactions without a memo in the memo window, so the task
+    # can mark them as not approved.
+    transactions_without_memo: list = None
 
 
 def save_to_ynab(
@@ -4612,14 +4624,19 @@ def update_from_statements(
     # holds as they are. Every read and check happens before the first change
     # of each phase, and a problem stops the task before any change of that
     # phase. Without `upload`, the task reads YNAB and reports the changes,
-    # but writes nothing to YNAB. Returns whether YNAB matches the statements
+    # but writes nothing to YNAB. After the changes, the task marks the
+    # transactions without a memo in the memo window as not approved.
+    # Returns whether YNAB matches the statements
     # at the end, with the counts of added, cleared, deleted, memo-updated,
     # and synced transactions, plus the cleared-balance deltas by account from
     # the final comparison used for writes: added sums the missing statement
     # amounts, cleared sums the uncleared YNAB amounts moved to cleared, and
     # deleted subtracts the cleared victim amounts. Paths that write nothing
     # return zero deltas for every account in `YNAB_ACCOUNT_NAMES`.
-    comparison = compare_with_ynab(plan, transactions, start_date)
+    memo_start_date = memo_window_start_date()
+    comparison = compare_with_ynab(
+        plan, transactions, start_date, memo_start_date
+    )
     date_corrections = find_transfer_date_corrections(
         transactions, comparison, plan
     )
@@ -4636,7 +4653,7 @@ def update_from_statements(
         _say("\n".join(lines))
         if not upload:
             _say("Preview only. YNAB unchanged.")
-            report_memo_count(comparison, start_date)
+            report_memo_count(comparison, memo_start_date)
             return (
                 False,
                 0,
@@ -4654,7 +4671,7 @@ def update_from_statements(
             "to earliest dates?"
         ):
             _say("Cancelled. YNAB unchanged.")
-            report_memo_count(comparison, start_date)
+            report_memo_count(comparison, memo_start_date)
             return (
                 False,
                 0,
@@ -4669,7 +4686,9 @@ def update_from_statements(
             )
         apply_transfer_date_corrections(plan, date_corrections)
         _say(f"Moved {len(date_corrections)} transfer(s) to earliest dates.")
-        comparison = compare_with_ynab(plan, transactions, start_date)
+        comparison = compare_with_ynab(
+            plan, transactions, start_date, memo_start_date
+        )
     report_ignored_counts(comparison)
     transactions_to_send, problems, transfer_early_dates = plan_additions(
         plan, comparison.missing_transactions
@@ -4677,7 +4696,7 @@ def update_from_statements(
     if problems:
         _say("Blocked:\n" + "\n".join(problems))
         _say("Fix the names in YNAB or in `transactions.json` and rerun.")
-        report_memo_count(comparison, start_date)
+        report_memo_count(comparison, memo_start_date)
         raise TaskError("YNAB unchanged. Fix and rerun.")
     victims_by_account = deletable_transactions(comparison)
     doomed_ids = {
@@ -4701,7 +4720,7 @@ def update_from_statements(
             say_sync_updates(sync_pushes)
         if not upload:
             _say("Preview only. YNAB unchanged.")
-            report_memo_count(comparison, start_date)
+            report_memo_count(comparison, memo_start_date)
             return (
                 False,
                 0,
@@ -4719,7 +4738,7 @@ def update_from_statements(
                 f"In YNAB, update {len(sync_pushes)} payees and memos?"
             ):
                 _say("Cancelled. YNAB unchanged.")
-                report_memo_count(comparison, start_date)
+                report_memo_count(comparison, memo_start_date)
                 return (
                     False,
                     0,
@@ -4738,14 +4757,16 @@ def update_from_statements(
             if any(item["transfer_change"] for item in sync_pushes):
                 _say("A transfer changed. Check the other side.")
         # The sync changes keys, so the plan below starts from fresh state.
-        comparison = compare_with_ynab(plan, transactions, start_date)
+        comparison = compare_with_ynab(
+            plan, transactions, start_date, memo_start_date
+        )
         transactions_to_send, problems, transfer_early_dates = plan_additions(
             plan, comparison.missing_transactions
         )
         if problems:
             _say("Blocked:\n" + "\n".join(problems))
             _say("Fix the names in YNAB or in `transactions.json` and rerun.")
-            report_memo_count(comparison, start_date)
+            report_memo_count(comparison, memo_start_date)
             if sync_count:
                 raise TaskError(
                     f"YNAB updated with {sync_count} payees and memos, but "
@@ -4777,7 +4798,9 @@ def update_from_statements(
         and not memo_count
     ):
         _say("YNAB already matches.")
-        report_memo_count(comparison, start_date)
+        if upload:
+            unapprove_transactions_without_memo(ctx, plan, comparison)
+        report_memo_count(comparison, memo_start_date)
         return (
             True,
             0,
@@ -4809,7 +4832,7 @@ def update_from_statements(
         say_memo_updates(memo_pushes)
     if not upload:
         _say("Preview only. YNAB unchanged.")
-        report_memo_count(comparison, start_date)
+        report_memo_count(comparison, memo_start_date)
         return (
             False,
             0,
@@ -4836,7 +4859,7 @@ def update_from_statements(
             )
         else:
             _say("Cancelled. YNAB unchanged.")
-        report_memo_count(comparison, start_date)
+        report_memo_count(comparison, memo_start_date)
         return (
             False,
             0,
@@ -4872,7 +4895,7 @@ def update_from_statements(
     allowed_new_keys = expected_auto_created_keys(
         transactions, transactions_to_send, transfer_early_dates
     )
-    result = compare_with_ynab(plan, transactions, start_date)
+    result = compare_with_ynab(plan, transactions, start_date, memo_start_date)
     if (
         not result.missing_transactions
         and result.uncleared_transactions
@@ -4881,7 +4904,9 @@ def update_from_statements(
         )
     ):
         clear_ynab_transactions(plan, result.uncleared_transactions)
-        result = compare_with_ynab(plan, transactions, start_date)
+        result = compare_with_ynab(
+            plan, transactions, start_date, memo_start_date
+        )
     if (
         result.missing_transactions
         or result.uncleared_transactions
@@ -4891,8 +4916,9 @@ def update_from_statements(
     ):
         log_ynab_differences(result)
         _say("YNAB still differs. Check YNAB.")
-        report_memo_count(result, start_date)
+        report_memo_count(result, memo_start_date)
         raise TaskError("YNAB differs after the changes.")
+    unapprove_transactions_without_memo(ctx, plan, result)
     if sync_count:
         synced_part = f", synced {sync_count} payees and memos"
     else:
@@ -4901,7 +4927,7 @@ def update_from_statements(
         f"Added {missing_count}, cleared {uncleared_count}, "
         f"deleted {delete_count}, updated {memo_count} memos{synced_part}."
     )
-    report_memo_count(result, start_date)
+    report_memo_count(result, memo_start_date)
     deltas = {account: decimal.Decimal(0) for account in YNAB_ACCOUNT_NAMES}
     for transaction in comparison.missing_transactions:
         deltas[transaction.account] += transaction.amount
@@ -5152,14 +5178,17 @@ def settle_questrade_transfers(plan):
     # whether the money has left. Runs after the statement step, so new
     # other sides that YNAB added by itself join the old unsettled ones, and
     # runs even when YNAB still misses the statements, since old unsettled
-    # legs still need their question each run. Returns zero when nothing
-    # clears.
+    # legs inside the history window still need their question each run.
+    # Returns zero when nothing clears.
+    pending_start = datetime.date.today() - datetime.timedelta(
+        days=QUESTRADE_PENDING_DAYS
+    )
     ynab_transactions = call_ynab(
         "read the Questrade transactions",
         ynab.TransactionsApi(plan.api_client).get_transactions_by_account,
         plan.plan_id,
         str(plan.questrade_account_id),
-        since_date=DEFAULT_FROM_DATE,
+        since_date=pending_start,
     )
     pending = [
         ynab_transaction
@@ -5379,13 +5408,21 @@ def find_open_account_id(accounts, account_name):
     return matches[0].id
 
 
-def compare_with_ynab(plan, transactions, start_date):
+def compare_with_ynab(plan, transactions, start_date, memo_start_date=None):
+    # Returns the comparison for `transactions`. The statement keys compare
+    # from `start_date` on, while the memo count and the transactions without
+    # a memo cover the memo window from `memo_start_date` on, which defaults
+    # to `start_date`.
     missing_transactions = []
     extra_keys_by_account = {}
     uncleared_transactions = []
     expected_keys_by_account = {}
     ynab_by_key_by_account = {}
     ynab_without_memo_count = 0
+    transactions_without_memo = []
+    if memo_start_date is None:
+        memo_start_date = start_date
+    fetch_start = min(start_date, memo_start_date)
     # Paired managed transfers use one YNAB date for both legs: the
     # earliest bank date of the pair. The map holds that date by object,
     # so each leg compares on the YNAB date while reports keep bank dates.
@@ -5401,7 +5438,7 @@ def compare_with_ynab(plan, transactions, start_date):
             ynab.TransactionsApi(plan.api_client).get_transactions_by_account,
             plan.plan_id,
             str(account_id),
-            since_date=start_date,
+            since_date=fetch_start,
         )
         statement_transactions = [
             transaction
@@ -5413,17 +5450,28 @@ def compare_with_ynab(plan, transactions, start_date):
             for ynab_transaction in ynab_transactions.data.transactions
             if not ynab_transaction.deleted
         ]
-        ynab_without_memo_count += sum(
-            1
+        memo_window_transactions = [
+            ynab_transaction
+            for ynab_transaction in visible_transactions
+            if ynab_transaction.var_date >= memo_start_date
+        ]
+        window_without_memo = [
+            ynab_transaction
+            for ynab_transaction in memo_window_transactions
+            if ynab_memo_missing(ynab_transaction)
+        ]
+        ynab_without_memo_count += len(window_without_memo)
+        transactions_without_memo.extend(window_without_memo)
+        comparison_transactions = [
+            ynab_transaction
             for ynab_transaction in visible_transactions
             if ynab_transaction.var_date >= start_date
-            and ynab_memo_missing(ynab_transaction)
-        )
+        ]
         missing, extra_keys, uncleared, expected_keys, ynab_by_key = (
             compare_account(
                 plan,
                 statement_transactions,
-                visible_transactions,
+                comparison_transactions,
                 early_by_id,
             )
         )
@@ -5440,6 +5488,7 @@ def compare_with_ynab(plan, transactions, start_date):
         expected_keys_by_account,
         ynab_by_key_by_account,
         ynab_without_memo_count,
+        transactions_without_memo,
     )
 
 
@@ -7083,17 +7132,56 @@ def ynab_memo_missing(ynab_transaction):
     return not (getattr(ynab_transaction, "memo", None) or "").strip()
 
 
-def report_memo_count(comparison, start_date):
-    # Reports how many YNAB transactions in the period have no memo. The
+def memo_window_start_date():
+    # Returns the first date of the memo window, `MEMO_WINDOW_DAYS` before
+    # today.
+    return datetime.date.today() - datetime.timedelta(days=MEMO_WINDOW_DAYS)
+
+
+def report_memo_count(comparison, memo_start_date):
+    # Reports how many YNAB transactions in the memo window have no memo. The
     # count comes from the comparison, so after the changes it already
     # includes the transactions that the current run added.
     count = comparison.ynab_without_memo_count
     _log(
-        f"transactions without a memo since {start_date.isoformat()}: {count}"
+        f"transactions without a memo since {memo_start_date.isoformat()}: "
+        f"{count}"
     )
     _say(
-        f"{count} transactions without a memo since {start_date.isoformat()}."
+        f"{count} transactions without a memo since "
+        f"{memo_start_date.isoformat()}."
     )
+
+
+def unapprove_transactions_without_memo(ctx, plan, comparison):
+    # Marks every YNAB transaction without a memo in the memo window as not
+    # approved. New transactions already start not approved, so only the
+    # older ones that someone approved need a change. Returns how many
+    # changed.
+    pending = [
+        ynab_transaction
+        for ynab_transaction in comparison.transactions_without_memo or []
+        if ynab_transaction.approved
+    ]
+    if not pending:
+        ctx.log("every transaction without a memo is already not approved")
+        return 0
+    updates = [
+        ynab.SaveTransactionWithIdOrImportId(
+            id=ynab_transaction.id, approved=False
+        )
+        for ynab_transaction in pending
+    ]
+    call_ynab(
+        "mark the transactions without a memo as not approved",
+        ynab.TransactionsApi(plan.api_client).update_transactions,
+        plan.plan_id,
+        ynab.PatchTransactionsWrapper(transactions=updates),
+    )
+    ctx.log(f"marked {len(pending)} transactions as not approved")
+    label = "transaction" if len(pending) == 1 else "transactions"
+    _say(f"Marked {len(pending)} {label} without a memo as not approved.")
+    return len(pending)
 
 
 def log_ynab_differences(comparison):
