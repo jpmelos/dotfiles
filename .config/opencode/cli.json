@@ -8,7 +8,8 @@
         "mode": "off"
     },
     "keybinds": {
+        "input.newline": "return",
         "input.submit": "shift+return",
-        "input.newline": "return"
+        "prompt.queue": "ctrl+shift+return"
     }
 }
