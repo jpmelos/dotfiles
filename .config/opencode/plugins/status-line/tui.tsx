@@ -1,10 +1,15 @@
 import { Plugin } from "@opencode/plugin/tui"
-import { createEffect, For, Show } from "solid-js"
+import { For, onCleanup, onMount, Show } from "solid-js"
 import type { Renderable } from "@opentui/core"
 
-// Show the container and profile names, the current directory, and the Git
-// branch on a row below the prompt. The launcher sets the container, profile,
-// and project root.
+type StatusPart = {
+  readonly text: string
+  readonly failed?: boolean
+}
+
+// Show the container and profile names, the MCP count, the current directory,
+// and the Git branch. The launcher sets the container, profile, and project
+// root.
 export default Plugin.define({
   id: "jpenv.status-line",
   setup: (context) => {
@@ -17,127 +22,116 @@ export default Plugin.define({
     if (profileName) {
       parts.push(`👤 ${profileName}`)
     }
-    // Without a container or profile there is nothing to show, such as
-    // outside a container.
-    if (parts.length === 0) {
-      return
-    }
-    const sessionID = () => {
-      const route = context.ui.router.current()
-      return route.type === "session" ? route.sessionID : undefined
-    }
-    // The label row already holds the directory and the branch, so the footer
-    // hides its own copy of them.
-    const removeFooterLocation = context.ui.slot({
+    // The chat footer already holds the live work counts, usage, and cost. The
+    // status line takes the left side of that row. The stock left side holds
+    // the turn spinner and location, so hide it for a session.
+    const removePromptStatus = context.ui.slot({
       append: "prompt.footer.status",
-      render: (props) => <HideFooterLocation context={context} sessionID={props.sessionID} />,
-    })
-    // The app slot renders below the route, so the label takes the row below
-    // the chat footer. The session route ends with one empty row below the
-    // prompt, and the label takes that row. An empty row follows the label.
-    const removeApp = context.ui.slot({
-      append: "app",
-      render: () => (
-        <Show when={sessionID()}>
-          {(id) => <SessionStatus context={context} parts={parts} sessionID={id()} />}
+      render: (props) => (
+        <Show when={props.sessionID}>
+          {(sessionID) => <SessionStatus context={context} parts={parts} sessionID={sessionID()} />}
         </Show>
       ),
     })
-    // The home footer keeps its stock content. The label takes the empty row
-    // below that content, and an empty row follows the label.
+    // The home footer holds the status line, the version, and the plugin
+    // failure count on one row. The MCP counter is part of the status line, so
+    // hide the stock MCP widget.
     const removeHome = context.ui.slot({
-      append: "home.footer",
+      append: "home.footer.status",
       render: () => <HomeStatus context={context} parts={parts} />,
     })
     return () => {
-      removeFooterLocation()
-      removeApp()
+      removePromptStatus()
       removeHome()
     }
   },
 })
 
-// The prompt footer shows the directory and the branch together while no turn
-// runs. The label row already shows both, so hide the footer text. The spinner
-// also sits inside a one-column left margin, which goes away so it lines up
-// with the label row.
-function HideFooterLocation(props: { context: Plugin.Context; sessionID?: string }) {
-  let footer: Renderable | undefined
-  createEffect(() => {
-    const sessionID = props.sessionID
-    if (!sessionID) {
+function SessionStatus(props: { context: Plugin.Context; parts: string[]; sessionID: string }) {
+  let statusLine: Renderable | undefined
+  // The stock status box is the first child of the prompt footer row. Hide it
+  // so the status line takes its place and the progress marker disappears.
+  const hideStockStatus = () => {
+    const row = statusLine?.parent
+    if (!row) {
       return
     }
-    // The prompt swaps the location label for the spinner while a turn runs,
-    // so read the turn state to run again after the swap.
-    props.context.data.session.status(sessionID)
-    queueMicrotask(() => {
-      const row = footer?.parent
-      if (!row) {
-        return
-      }
-      const [status] = row.getChildren()
-      if (status) {
-        clearSpinnerMargin(status)
-      }
-      const label = row.findDescendantById("prompt.footer.location")
-      if (label && !label.isDestroyed) {
-        label.visible = false
-      }
-    })
-  })
-  return <box ref={(node) => (footer = node)} width={0} height={0} flexShrink={0} />
-}
-
-// A spinner renderable is the only one that carries frames. The prompt wraps
-// it in a box with a one-column left margin.
-function clearSpinnerMargin(node: Renderable) {
-  if ("frames" in node) {
-    if (node.parent) {
-      node.parent.marginLeft = 0
+    const [stock] = row.getChildren()
+    if (stock && stock !== statusLine && !stock.isDestroyed) {
+      stock.visible = false
     }
-    return
   }
-  for (const child of node.getChildren()) {
-    clearSpinnerMargin(child)
-  }
-}
-
-// The label row starts at the prompt left edge plus the session padding.
-const LABEL_INDENT = 2
-
-// The label row takes the empty row that the session route leaves below the
-// prompt. An empty row follows the label.
-function SessionStatus(props: { context: Plugin.Context; parts: string[]; sessionID: string }) {
+  onMount(() => {
+    props.context.renderer.on("frame", hideStockStatus)
+    hideStockStatus()
+  })
+  onCleanup(() => props.context.renderer.off("frame", hideStockStatus))
   return (
     <box
-      width="100%"
-      flexDirection="column"
-      flexShrink={0}
-      marginTop={-1}
-      paddingLeft={LABEL_INDENT}
-      paddingRight={1}
+      ref={(node) => (statusLine = node)}
+      flexDirection="row"
+      flexWrap="wrap"
+      columnGap={1}
+      flexGrow={1}
+      flexShrink={1}
+      minWidth={0}
     >
-      <box width="100%" flexDirection="row" flexWrap="wrap" columnGap={1} flexShrink={0}>
-        <StatusParts context={props.context} parts={props.parts} sessionID={props.sessionID} />
-      </box>
-      <box height={1} flexShrink={0} />
+      <StatusParts context={props.context} parts={props.parts} sessionID={props.sessionID} />
     </box>
   )
 }
 
-// The home footer keeps the stock MCP count, hints, and version. The label
-// takes the empty row below them, and an empty row follows the label. The
-// label starts at the same left edge as the MCP count.
 function HomeStatus(props: { context: Plugin.Context; parts: string[] }) {
+  let statusLine: Renderable | undefined
+  // Hide the stock MCP widget that sits before the status line in the home
+  // footer row. The status line has its own MCP counter.
+  const hideStockMcp = () => {
+    const row = statusLine?.parent
+    if (!row) {
+      return
+    }
+    const children = row.getChildren()
+    const index = children.indexOf(statusLine)
+    if (index === -1) {
+      return
+    }
+    for (let childIndex = 0; childIndex < index; childIndex++) {
+      const child = children[childIndex]
+      if (!child.isDestroyed && containsText(child, "MCP")) {
+        child.visible = false
+      }
+    }
+  }
+  onMount(() => {
+    props.context.renderer.on("frame", hideStockMcp)
+    hideStockMcp()
+  })
+  onCleanup(() => props.context.renderer.off("frame", hideStockMcp))
   return (
-    <box width="100%" flexDirection="column" flexShrink={0} marginTop={-1} paddingLeft={2} paddingRight={2}>
-      <box width="100%" flexDirection="row" flexWrap="wrap" columnGap={1} flexShrink={0}>
-        <StatusParts context={props.context} parts={props.parts} />
-      </box>
-      <box height={1} flexShrink={0} />
+    <box
+      ref={(node) => (statusLine = node)}
+      flexDirection="row"
+      flexWrap="wrap"
+      columnGap={1}
+      flexShrink={1}
+      minWidth={0}
+    >
+      <StatusParts context={props.context} parts={props.parts} />
     </box>
   )
+}
+
+function containsText(node: Renderable, text: string) {
+  const plainText = (node as Renderable & { plainText?: unknown }).plainText
+  if (typeof plainText === "string" && plainText.includes(text)) {
+    return true
+  }
+  for (const child of node.getChildren()) {
+    if (containsText(child, text)) {
+      return true
+    }
+  }
+  return false
 }
 
 function StatusParts(props: { context: Plugin.Context; parts: string[]; sessionID?: string }) {
@@ -149,10 +143,21 @@ function StatusParts(props: { context: Plugin.Context; parts: string[]; sessionI
     return props.context.data.location.default()
   }
   const labelParts = () => {
-    const parts = [...props.parts]
+    const parts: StatusPart[] = props.parts.map((text) => ({ text }))
     const current = location()
+    const servers = props.context.data.location.mcp.server.list(current) ?? []
+    const failed = servers.filter((server) => server.status.status === "failed").length
+    if (failed > 0) {
+      parts.push({
+        text: `🔌❌ ${failed} MCP${failed === 1 ? "" : "s"} failed`,
+        failed: true,
+      })
+    } else {
+      const connected = servers.filter((server) => server.status.status === "connected").length
+      parts.push({ text: `🔌 ${connected} MCP${connected === 1 ? "" : "s"}` })
+    }
     if (current) {
-      parts.push(`📌 ${props.context.ui.format.path(current.directory)}`)
+      parts.push({ text: `📌 ${props.context.ui.format.path(current.directory)}` })
       const insideProject =
         projectRoot !== "" &&
         (current.directory === projectRoot ||
@@ -161,7 +166,7 @@ function StatusParts(props: { context: Plugin.Context; parts: string[]; sessionI
         ? props.context.data.location.vcs.info(current)?.branch.current
         : undefined
       if (branch) {
-        parts.push(`🌿 ${branch}`)
+        parts.push({ text: `🌿 ${branch}` })
       }
     }
     return parts
@@ -171,8 +176,13 @@ function StatusParts(props: { context: Plugin.Context; parts: string[]; sessionI
   return (
     <For each={labelParts()}>
       {(part) => (
-        <text fg={props.context.theme.text.muted} wrapMode="char" flexShrink={1} minWidth={0}>
-          {part}
+        <text
+          fg={part.failed ? props.context.theme.text.feedback.error.base : props.context.theme.text.muted}
+          wrapMode="char"
+          flexShrink={1}
+          minWidth={0}
+        >
+          {part.text}
         </text>
       )}
     </For>
