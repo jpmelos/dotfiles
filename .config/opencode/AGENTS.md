@@ -20,9 +20,9 @@
 - When planning (writing plans, specs, etc.), discuss the plan in the chat.
   *Never* write it to a file unless the user explicitly asks you to.
 - The project root is *always* the current working directory.
-- When you need a temporary file that will not be committed, create it under
-  `/tmp`. *Never* create it under `~/devel`.
-- When you want to share a file with the user, save it to `/tmp/shared`.
+- When you need a temporary file that will not be committed, or when you need
+  to share a file with the user, create it under `jpenv-scratch` in the project
+  root.
 - When citing code paths, *always* use paths *relative* to the project root,
   including the most relevant lines when applicable.
   - For example: src/main.rs, src/main.rs:45, or src/lib.rs:23-56.
@@ -36,14 +36,21 @@
 - Read it at the start of each task.
 - Follow its links to other files under `jpenv-scratch/ai-memory` that apply to
   the current task and read them.
+- Read files from `jpenv-scratch/ai-memory/index.md` that overlap with the new
+  facts.
 - *NEVER* trust memory as truth.
 - Check each claim from memory against its source.
 - If the source differs, use the source.
 - Discard memory facts that the source contradicts.
-- When you learn a durable fact about the project, save it with the `learn`
-  skill.
-- You may create more files under `jpenv-scratch/ai-memory` to keep facts
-  organized.
+- When you learn a durable fact about the project, save it in
+  `jpenv-scratch/ai-memory` from the repository root.
+- Save only durable facts that will help future runs.
+- Update the file that already holds related facts.
+- Create a new file only for a distinct topic.
+- Name files by topic, for example `testing.md`.
+- Keep each fact orthogonal to every other fact.
+- Merge facts that overlap instead of duplicating them.
+- Do not move review decisions out of `jpenv-scratch/ai-memory/reviews`.
 - Store task-specific memory in `jpenv-scratch/ai-memory/tasks`.
 - Name each task file with `YYYY-MM-DD-` prefix plus ticket, branch, or
   subject, for example `2026-10-30-org-1698-local-presence.md`.
@@ -51,10 +58,15 @@
 - Create a new dated file only for a distinct task.
 - Keep only task-specific facts in the dated file.
 - Keep `index.md` as the entry point to all memory.
-- List every memory file in `index.md` with a short summary of what it holds,
-  except task files.
+- List every memory file in `index.md` except task files and review files.
+- Add a short summary next to each entry that states what the file holds.
+- Keep entries organized by topic.
+- Put the most important entries first.
+- Remove entries for deleted files.
 - If `jpenv-scratch/ai-memory/tasks/index.md` exists, link to it from
   `index.md`. Do not list each task file in `index.md`.
+- If `jpenv-scratch/ai-memory/reviews/index.md` exists, link to it from
+  `index.md`. Do not list each review file in `index.md`.
 
 # Titles and Descriptions
 

@@ -342,8 +342,8 @@
 # /   because a link can lead out of the mount of the repository. A link
 # /   inside the origin stays a link with the same target in the copy, so the
 # /   copy never brings a host file from outside of the origin into the
-# /   container. The `learn` skill writes to the origin, so it works only from
-# /   the dotfiles project.
+# /   container. The project memory instructions write to the origin, so they
+# /   work only from the dotfiles project.
 # /
 # /   The container is limited to a number of processes, an amount of memory,
 # /   a number of CPUs, a number of open files, and a number of processes per
