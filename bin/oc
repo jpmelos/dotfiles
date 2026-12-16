@@ -57,9 +57,10 @@
 # /                     like on the host. Append `:rw` for read-write,
 # /                     otherwise the mount is read-only. A read-write
 # /                     source that touches a dotfiles repository fails,
-# /                     unless the launch starts in one of them. A source
-# /                     that is, holds, or sits in a hidden profile
-# /                     directory fails.
+# /                     unless the launch starts in one of them. A
+# /                     read-write source that touches a read-only
+# /                     `jpenv-bin` directory fails. A source that is,
+# /                     holds, or sits in a hidden profile directory fails.
 # /   --verbose         Print the Docker command before running it
 # /   --help, -h        Show this help
 # /
@@ -110,6 +111,10 @@
 # /   contents. A profile directory with no projects can be hidden. A
 # /   profile directory with a `.git` entry is an error. A directory
 # /   right below `~/devel` whose name is not a profile is never hidden.
+# /
+# /   Each `jpenv-bin` directory below `~/devel` mounts read-only over
+# /   the `~/devel` mount. A run that starts inside one keeps that
+# /   directory read-write.
 # /
 # /   A path below `~/devel` that resolves outside `~/devel` is not a
 # /   project. The launcher warns and starts the container in `~/devel`.
@@ -373,12 +378,14 @@
 # /   The `~/devel` mount is read-write, and file tools may reach all of
 # /   it, so the agent can edit every repository that the container sees
 # /   under `~/devel`, not only the project. See `Projects` for the
-# /   repositories that the container sees. Only the dotfiles repositories
-# /   are read-only, and a run that starts in either one keeps both
-# /   read-write. Move a repository that the agent must not touch out
-# /   of `~/devel`. A hidden profile directory stays hidden only
-# /   below `~/devel`, and the launcher refuses an `--add-volume` mount
-# /   that exposes one at another path. Each `--add-volume` mount exposes
+# /   repositories that the container sees. The dotfiles repositories
+# /   mount read-only unless the project is one of them, because a run that
+# /   starts in either one keeps both read-write. Each `jpenv-bin` directory
+# /   mounts read-only unless the container starts inside it. Move a
+# /   repository that the agent must not touch out of `~/devel`. A hidden
+# /   profile directory stays hidden only below `~/devel`, and the launcher
+# /   refuses an `--add-volume` mount that exposes one at another path.
+# /   Each `--add-volume` mount exposes
 # /   one more host directory to the agent. The mount is read-only unless
 # /   it ends in `:rw`. The launcher mounts the resolved source. It refuses
 # /   a source that is a link. It refuses a source that is not a directory
@@ -516,6 +523,10 @@ CONTAINER_SCRIPT_NAME = "jpenv-container.sh"
 # repository. The container sees it read-only when it is present, unless the
 # project is one of the dotfiles repositories.
 OVERLAY_DOTFILES_DIR_NAME = "dotfiles-overlay"
+# Name of the directory that holds the project commands. The container sees
+# every directory with this name below `~/devel` read-only unless the
+# container starts inside it.
+JPENV_BIN_DIR_NAME = "jpenv-bin"
 # Prefix of the host directory, right below `/tmp`, where the
 # `tmux_pane_state` and `tmux_pane_chime` scripts write and
 # `tmux_pane_state_sync` reads. The user name follows the prefix. See the
@@ -690,6 +701,9 @@ def main():
     hidden_dirs = resolve_hidden_dirs(
         paths, launch, profile, default_profile, user_profiles
     )
+    read_only_bin_dirs = resolve_read_only_bin_dirs(
+        paths, launch.workdir, hidden_dirs
+    )
 
     # The options are checked before the Docker probe, so a typo in one of
     # them fails without a round trip to the daemon.
@@ -707,6 +721,7 @@ def main():
         profile_paths,
         launch.project_root,
         hidden_dirs,
+        read_only_bin_dirs,
     )
 
     log(f"Profile: {profile}")
@@ -818,6 +833,7 @@ def main():
         container_name=container_name,
         harness_print_mode=options.harness_print_mode,
         hidden_dirs=hidden_dirs,
+        read_only_bin_dirs=read_only_bin_dirs,
         extra_volumes=extra_volumes,
         gateway_ip=gateway_plan["ip"],
         gateway_token=gateway_token,
@@ -2681,6 +2697,9 @@ class RunConfig:
     harness_print_mode: bool
     # The profile directories that the container does not show.
     hidden_dirs: list
+    # The `(path, resolved_path)` pairs of the read-only `jpenv-bin`
+    # directories below `~/devel`.
+    read_only_bin_dirs: list
     # Checked `--add-volume` mounts, in the order given.
     extra_volumes: list = field(default_factory=list)
     # The default Docker bridge address of the gateway container.
@@ -2879,6 +2898,47 @@ def is_dotfiles_project(paths, project_root):
     }
 
 
+def resolve_read_only_bin_dirs(paths, workdir, hidden_dirs):
+    # Returns the `(path, resolved_path)` pairs of the `jpenv-bin`
+    # directories below `~/devel` that the container sees. Each one mounts
+    # read-only over the `~/devel` mount unless the container starts inside
+    # it. Hidden profile directories stay hidden, so their `jpenv-bin`
+    # directories are not mounted.
+    hidden_resolved_paths = {
+        hidden_dir.resolved_path for hidden_dir in hidden_dirs
+    }
+    bin_dirs = []
+    seen_resolved_paths = set()
+    for directory, dirnames, _ in os.walk(
+        paths.resolved_devel_dir, topdown=True, followlinks=False
+    ):
+        # Never descend into links or into hidden profile directories.
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if not os.path.islink(os.path.join(directory, name))
+            and os.path.join(directory, name) not in hidden_resolved_paths
+        ]
+        if os.path.basename(directory) != JPENV_BIN_DIR_NAME:
+            continue
+        container_path = map_to_container_path(directory, paths)
+        if container_path is None:
+            continue
+        resolved_path = os.path.realpath(directory)
+        if resolved_path in seen_resolved_paths:
+            continue
+        hidden_dir = find_hidden_dir(
+            container_path, resolved_path, hidden_dirs
+        )
+        if hidden_dir is not None:
+            continue
+        if container_path == workdir or is_below(workdir, container_path):
+            continue
+        seen_resolved_paths.add(resolved_path)
+        bin_dirs.append((container_path, resolved_path))
+    return sorted(bin_dirs)
+
+
 def devel_mount_args(run_config):
     paths = run_config.paths
     args = [
@@ -2901,6 +2961,12 @@ def devel_mount_args(run_config):
     if not is_dotfiles_project(paths, run_config.project_root):
         for repo_dir, resolved_repo_dir in read_only_repo_dirs(paths):
             args += ["--volume", f"{resolved_repo_dir}:{repo_dir}:ro"]
+
+    # Every `jpenv-bin` directory mounts read-only over the `~/devel` mount,
+    # so the agent cannot change a command that the host runs. A run that
+    # starts inside one keeps that directory read-write.
+    for bin_dir, resolved_bin_dir in run_config.read_only_bin_dirs:
+        args += ["--volume", f"{resolved_bin_dir}:{bin_dir}:ro"]
 
     # Each hidden directory gets an empty, read-only tmpfs over it, so its
     # projects stay out of the container. Docker sorts the bind mounts and the
@@ -3081,7 +3147,12 @@ EXTRA_VOLUME_RESERVED_PREFIXES = (
 
 
 def resolve_extra_volumes(
-    raw_specs, paths, profile_paths, project_root, hidden_dirs
+    raw_specs,
+    paths,
+    profile_paths,
+    project_root,
+    hidden_dirs,
+    read_only_bin_dirs,
 ):
     # Check each `--add-volume` spec and return the mounts in order. Fail on
     # the first bad spec, so no run starts with a partial set.
@@ -3089,7 +3160,12 @@ def resolve_extra_volumes(
     seen_targets = set()
     for spec in raw_specs:
         volume = parse_add_volume_spec(
-            spec, paths, profile_paths, project_root, hidden_dirs
+            spec,
+            paths,
+            profile_paths,
+            project_root,
+            hidden_dirs,
+            read_only_bin_dirs,
         )
         if volume.target in seen_targets:
             die(f"--add-volume {spec!r} repeats target {volume.target}")
@@ -3101,7 +3177,12 @@ def resolve_extra_volumes(
 
 
 def parse_add_volume_spec(
-    spec, paths, profile_paths, project_root, hidden_dirs
+    spec,
+    paths,
+    profile_paths,
+    project_root,
+    hidden_dirs,
+    read_only_bin_dirs,
 ):
     # Parse one `<path>[:rw]` or `<source>:<target>[:rw]` spec. A single path
     # uses the same value for source and target. A path with `:` has no
@@ -3153,6 +3234,9 @@ def parse_add_volume_spec(
     check_add_volume_target(spec, target, paths, profile_paths)
     check_add_volume_read_only_repos(
         spec, source, paths, project_root, read_only
+    )
+    check_add_volume_read_only_bin_dirs(
+        spec, source, read_only_bin_dirs, read_only
     )
     check_add_volume_hidden_profile(spec, source, hidden_dirs)
     check_add_volume_launcher_data(spec, source, paths)
@@ -3250,6 +3334,26 @@ def check_add_volume_read_only_repos(
                     f"--add-volume {spec!r} touches the read-only "
                     f"repository {repo_dir}, must be read-only"
                 )
+
+
+def check_add_volume_read_only_bin_dirs(
+    spec, source, read_only_bin_dirs, read_only
+):
+    # A read-write extra mount that holds a read-only `jpenv-bin`
+    # directory, sits in one, or is one exposes it read-write at a second
+    # path. A run that starts inside one does not have it in the list.
+    if read_only:
+        return
+    for bin_dir, resolved_bin_dir in read_only_bin_dirs:
+        if (
+            source == resolved_bin_dir
+            or is_below(source, resolved_bin_dir)
+            or is_below(resolved_bin_dir, source)
+        ):
+            die(
+                f"--add-volume {spec!r} touches the read-only "
+                f"directory {bin_dir}, must be read-only"
+            )
 
 
 def check_add_volume_hidden_profile(spec, source, hidden_dirs):
