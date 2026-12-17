@@ -1,8 +1,8 @@
-^/.ruff_cache
 ^/.config/opencode
 ^/.git
 ^/.gitignore
 ^/.mdformat.toml
+^/.ruff_cache
 ^/.stow-local-ignore
 ^/.stowrc
 ^/README.md
@@ -12,3 +12,4 @@
 ^/ruff.toml
 ^/scripts
 ^/stylua.toml
+__pycache__

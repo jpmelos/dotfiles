@@ -23,6 +23,7 @@ operation_path() {
         path="${path%"${marker}"}"
     done
     path="${path%% => *}"
+    path="${path%% -> *}"
     printf '%s' "${path}"
 }
 
@@ -30,41 +31,69 @@ is_operation_line() {
     [[ $1 =~ ^(LINK|UNLINK|MKDIR|RMDIR|MV):?[[:space:]] ]]
 }
 
-if ! dry_run_output="$(stow -n -v -R . "$@" 2>&1)"; then
-    printf '%s\n' "${dry_run_output}" >&2
-    exit 1
+if dry_run_output="$(stow -n -v -R . "$@" 2>&1)"; then
+    dry_run_status=0
+else
+    dry_run_status=$?
 fi
 mapfile -t dry_run_lines <<< "${dry_run_output}"
 
 # A restow plans the removal of every link and its creation again. Stow
-# cancels the pairs that undo each other and marks them in its output, so
-# collect the paths of the cancelled pairs.
-declare -A cancelled_paths=()
-for line in "${dry_run_lines[@]}"; do
-    if [[ ${line} == *"(reverts previous action)" ]]; then
-        path="$(operation_path "${line}")"
-        cancelled_paths["${path}"]=1
+# cancels the pairs that undo each other and marks them in its output. Pair
+# each reverting action with the previous action of the same kind and path so
+# that both lines are hidden without hiding other actions on that path.
+declare -A hidden_lines=()
+declare -A active_lines=()
+for index in "${!dry_run_lines[@]}"; do
+    line="${dry_run_lines[${index}]}"
+    if ! is_operation_line "${line}"; then
+        continue
+    fi
+    path="$(operation_path "${line}")"
+    action="${line%% *}"
+    action="${action%:}"
+    case "${action}" in
+        LINK|UNLINK) operation_type=link ;;
+        MKDIR|RMDIR) operation_type=dir ;;
+        *) operation_type="${action}" ;;
+    esac
+    key="${operation_type} ${path}"
+    if [[ ${line} == *"(duplicates previous action)"* ]]; then
+        hidden_lines["${index}"]=1
+    elif [[ ${line} == *"(reverts previous action)"* ]]; then
+        hidden_lines["${index}"]=1
+        previous="${active_lines[${key}]:-}"
+        if [ -n "${previous}" ]; then
+            hidden_lines["${previous}"]=1
+        fi
+        active_lines["${key}"]=""
+    else
+        active_lines["${key}"]="${index}"
     fi
 done
 
 # Keep every line that is not part of a cancelled pair.
 preview_lines=()
 has_change=false
-for line in "${dry_run_lines[@]}"; do
-    if [ -z "${line}" ] \
-        || [[ ${line} == *"(reverts previous action)" ]] \
-        || [[ ${line} == *"(duplicates previous action)" ]]; then
+for index in "${!dry_run_lines[@]}"; do
+    line="${dry_run_lines[${index}]}"
+    if [ -z "${line}" ] || [ -n "${hidden_lines[${index}]:-}" ]; then
         continue
     fi
     if is_operation_line "${line}"; then
-        path="$(operation_path "${line}")"
-        if [ -n "${cancelled_paths[${path}]:-}" ]; then
-            continue
-        fi
         has_change=true
     fi
     preview_lines+=("${line}")
 done
+
+if [ "${dry_run_status}" -ne 0 ]; then
+    for line in "${preview_lines[@]}"; do
+        if ! is_operation_line "${line}"; then
+            printf '%s\n' "${line}" >&2
+        fi
+    done
+    exit "${dry_run_status}"
+fi
 
 for line in "${preview_lines[@]}"; do
     printf '%s\n' "${line}" >&2
