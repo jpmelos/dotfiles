@@ -81,6 +81,7 @@
     root = rev-parse --show-toplevel
     nuke = "! f() { source "$HOME/devel/dotfiles/references/scripts/gitfunctions.sh"; __git_nuke; }; f"
     big-revert = "! f() { source "$HOME/devel/dotfiles/references/scripts/gitfunctions.sh"; __git_big_revert; }; f"
+    sync = "! f() { source "$HOME/devel/dotfiles/references/scripts/gitfunctions.sh"; __git_sync "$@"; }; f"
 
     # List of shorthands:
     # a = add

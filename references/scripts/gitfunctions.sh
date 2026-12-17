@@ -462,6 +462,64 @@ __git_pull_stack() {
     done
 }
 
+__git_sync() {
+    if [ $# -ne 1 ]; then
+        echo "Error: git sync takes exactly one branch name." >&2
+        return 1
+    fi
+    local branch="$1"
+    if ! git show-ref --verify --quiet "refs/heads/$branch"; then
+        git fetch origin "$branch" || {
+            echo "Error: cannot fetch branch '$branch' from origin." >&2
+            return 1
+        }
+        if ! git rev-parse --verify --quiet \
+            "refs/remotes/origin/$branch" >/dev/null; then
+            echo "Error: no remote branch 'origin/$branch'." >&2
+            return 1
+        fi
+        echo "Creating $branch from origin/$branch..."
+        git branch --track "$branch" "origin/$branch" || return 1
+        return 0
+    fi
+    local upstream
+    upstream="$(git for-each-ref --format='%(upstream)' \
+        "refs/heads/$branch")" || return 1
+    case "$upstream" in
+        refs/remotes/*) ;;
+        *)
+            echo "Error: branch '$branch' tracks no remote branch." >&2
+            return 1
+            ;;
+    esac
+    local remote="${upstream#refs/remotes/}"
+    remote="${remote%%/*}"
+    local remote_branch="${upstream#refs/remotes/$remote/}"
+    git fetch "$remote" "$remote_branch" || {
+        echo "Error: cannot fetch '$remote_branch' from '$remote'." >&2
+        return 1
+    }
+    local local_sha
+    local remote_sha
+    local_sha="$(git rev-parse "refs/heads/$branch")" || return 1
+    remote_sha="$(git rev-parse "$upstream")" || return 1
+    if [ "$local_sha" = "$remote_sha" ]; then
+        echo "Branch '$branch' is already up to date."
+        return 0
+    fi
+    if ! git merge-base --is-ancestor "$local_sha" "$remote_sha"; then
+        echo "Error: branch '$branch' cannot fast-forward to" \
+            "'$upstream'." >&2
+        return 1
+    fi
+    if [ "$branch" = "$(git branch --show-current)" ]; then
+        git merge --ff-only "$upstream" || return 1
+        return 0
+    fi
+    echo "Updating $branch to $upstream..."
+    git branch -f "$branch" "$remote_sha" || return 1
+}
+
 __git_rebase_merge_base() {
     if [ $# -gt 0 ]; then
         echo "Error: grbicm takes no arguments." >&2
