@@ -76,8 +76,7 @@ Obtain the files first. Before you review the files, read each listed file.
 
 This section applies to all review kinds.
 
-A review is a task. Use task-specific memory in
-`jpenv-scratch/ai-memory/tasks`.
+A review is a task. Keep review memory under the project memory rules.
 
 A review job can span several days.
 
@@ -85,9 +84,6 @@ Uncommitted changes belong to the current branch.
 
 Check prior decisions at the start.
 
-- Do not trust memory as truth.
-- Check each claim from memory against its source.
-- If the source differs, use the source.
 - List files in `jpenv-scratch/ai-memory/tasks` from the repository root.
 - Select files with names that match the review target.
 - For branch reviews, ref reviews, and PR reviews, use the ticket, the issue,
@@ -105,20 +101,10 @@ Check prior decisions at the start.
 
 Save decisions at the end.
 
-- If the folder does not exist, create `jpenv-scratch/ai-memory/tasks`.
-- Write decisions and facts that will help future review rounds to a file in
-  that folder.
 - Record explicit user choices such as fix, ignore, or document in the PR
   description.
 - Record facts about the code, the intent, and the scope that affect future
   reviews.
-- Name the file with `YYYY-MM-DD-` prefix plus ticket, PR number, branch, file,
-  or subject, for example `2026-10-30-org-1698-local-presence.md`.
-- Update the same file on later runs.
-- Create a new dated file only for a distinct task.
-- Move facts that apply to all tasks to
-  `jpenv-scratch/ai-memory/tasks/index.md`.
-- Keep only task-specific facts in the dated file.
 
 Report inherited decisions in the review.
 
