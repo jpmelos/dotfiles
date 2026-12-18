@@ -95,8 +95,6 @@ Check prior decisions at the start.
 - If you have confidence that a prior decision is wrong, push back against it.
 - When a different choice helps the project, push back.
 - Do not keep a bad decision because a prior review made it.
-- If `jpenv-scratch/ai-memory/tasks/index.md` exists, read it.
-- Apply its rules in the current review.
 
 Save decisions at the end.
 
