@@ -105,14 +105,6 @@ Save decisions at the end.
 - Record facts about the code, the intent, and the scope that affect future
   reviews.
 
-Report inherited decisions in the review.
-
-- List each decision inherited from a prior review file.
-- State the source file name for each inherited decision.
-- If the old decision still applies, state why it still applies.
-- If the old decision is wrong, state why it is wrong.
-- If the old decision is wrong, do not follow it.
-
 ## Review
 
 Present the review in this exact order:
@@ -175,8 +167,12 @@ description.
 
 ### Inherited decisions
 
-Report inherited decisions as defined in Review memory. Apply the rules there
-to each decision.
+Report inherited decisions in the review.
+
+- List each decision inherited from a prior review file.
+- State the source file name for each inherited decision.
+- If the old decision still applies, state why it still applies.
+- If the old decision is wrong, state why and do not follow it.
 
 ### Critical issues, Warnings, Suggestions
 
