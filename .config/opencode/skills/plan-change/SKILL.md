@@ -166,7 +166,6 @@ Write real newlines, not escape sequences.
 
 ## 5. Output
 
-Present the full plan in the chat as readable text. Do not wrap the plan in a
-code block. Do not emit raw Markdown. Do not write the plan to a file. If the
-user requests a save, write the plan as Markdown to the requested location at
-that time.
+Present the full plan as readable text. Do not wrap the plan in a code block.
+Do not emit raw Markdown. If the user requests a save, write the plan as Markdown
+to the requested location.
