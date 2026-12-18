@@ -167,5 +167,5 @@ Write real newlines, not escape sequences.
 ## 5. Output
 
 Present the full plan as readable text. Do not wrap the plan in a code block.
-Do not emit raw Markdown. If the user requests a save, write the plan as Markdown
-to the requested location.
+Do not emit raw Markdown. If the user requests a save, write the plan as
+Markdown to the requested location.
