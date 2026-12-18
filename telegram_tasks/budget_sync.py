@@ -2,8 +2,8 @@
 # balances to YNAB.
 #
 # Run it with `/budget_sync` from the allowlisted chat. Optional words
-# after the name are `--no-download`, `--no-upload`, and
-# `--questrade-config-token`.
+# after the name are `--no-download`, `--no-upload`, `--fresh-session`,
+# and `--questrade-config-token`.
 #
 # BMO comes from the Bash script `bin/budget_sync_bmo`, which drives
 # `agent-browser` and reports progress as it runs. Wise comes from the Wise
@@ -74,6 +74,8 @@ HELP = (
     "Flags:\n"
     "--no-download: reuse the last statements and balances.\n"
     "--no-upload: preview only, YNAB stays unchanged.\n"
+    "--fresh-session: start a new BMO browser session instead of the "
+    "saved one.\n"
     "--questrade-config-token: redeem the config Questrade token "
     "instead of the saved one."
 )
@@ -279,9 +281,12 @@ def run(ctx, args=None):
     a short summary for the chat."""
     global _CTX
     _CTX = ctx
-    no_download, no_upload, questrade_config_token = parse_task_args(
-        list(args or [])
-    )
+    (
+        no_download,
+        no_upload,
+        questrade_config_token,
+        fresh_session,
+    ) = parse_task_args(list(args or []))
     ctx.say("Budget sync started.")
     try:
         ynab_api_key = read_config_text(
@@ -303,6 +308,11 @@ def run(ctx, args=None):
                 "--questrade-config-token needs a download, so it has no "
                 "effect with --no-download."
             )
+        if fresh_session:
+            _say(
+                "--fresh-session needs a download, so it has no effect "
+                "with --no-download."
+            )
         use_last_statements(paths)
         balances, questrade_balance = load_balances(ctx)
         if balances is None and questrade_balance is None:
@@ -321,7 +331,9 @@ def run(ctx, args=None):
         ctx.log(f"Questrade total {format_amount(questrade_balance)}")
         _say(f"Got Questrade balance {format_amount(questrade_balance)}.")
         wise_balance = run_wise_download(ctx, paths, start_date)
-        balances = run_download(ctx, paths, start_date)
+        balances = run_download(
+            ctx, paths, start_date, fresh_session=fresh_session
+        )
         balances[Account.WISE] = wise_balance
         save_balances(ctx, balances, questrade_balance)
 
@@ -400,16 +412,24 @@ def run(ctx, args=None):
 @click.option("--no-download", is_flag=True, default=False)
 @click.option("--no-upload", is_flag=True, default=False)
 @click.option("--questrade-config-token", is_flag=True, default=False)
-def _budget_sync_options(no_download, no_upload, questrade_config_token):
+@click.option("--fresh-session", is_flag=True, default=False)
+def _budget_sync_options(
+    no_download, no_upload, questrade_config_token, fresh_session
+):
     # Holds the CLI options. `parse_task_args` runs it without exiting, so
     # its errors raise instead.
-    return no_download, no_upload, questrade_config_token
+    return (
+        no_download,
+        no_upload,
+        questrade_config_token,
+        fresh_session,
+    )
 
 
 def parse_task_args(args):
-    # Returns no-download, no-upload, and questrade-config-token from
-    # `args`, the words after the task name, with the same rules as a
-    # regular CLI.
+    # Returns no-download, no-upload, questrade-config-token, and
+    # fresh-session from `args`, the words after the task name, with the
+    # same rules as a regular CLI.
     # Telegram replaces `--` with an n-dash or an m-dash, so leading `-`,
     # `–` (U+2013), and `—` (U+2014) all count as `--`.
     normalized = []
@@ -418,12 +438,15 @@ def parse_task_args(args):
             argument = "--" + argument.lstrip("-–—")
         normalized.append(argument)
     try:
-        no_download, no_upload, questrade_config_token = (
-            _budget_sync_options.main(normalized, standalone_mode=False)
-        )
+        (
+            no_download,
+            no_upload,
+            questrade_config_token,
+            fresh_session,
+        ) = _budget_sync_options.main(normalized, standalone_mode=False)
     except click.ClickException as error:
         raise TaskError(str(error)) from error
-    return no_download, no_upload, questrade_config_token
+    return no_download, no_upload, questrade_config_token, fresh_session
 
 
 # -----------------------------------------------------------------------------
@@ -871,7 +894,7 @@ def record_last_run(ctx, full=True):
 # -----------------------------------------------------------------------------
 
 
-def run_download(ctx, paths, start_date):
+def run_download(ctx, paths, start_date, fresh_session=False):
     # Runs the Bash script that downloads the BMO statements, and returns the
     # current balance of each account. The script reports progress as it runs.
     command = [
@@ -882,6 +905,8 @@ def run_download(ctx, paths, start_date):
         start_date.isoformat(),
         "--protocol",
     ]
+    if fresh_session:
+        command.append("--fresh-session")
     try:
         process = subprocess.Popen(
             command,

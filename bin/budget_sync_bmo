@@ -7,7 +7,9 @@ set -euo pipefail
 # in the state directory.
 #
 # Usage: budget_sync_bmo [--state-dir DIR] [--from-date YYYY-MM-DD]
-#                        [--protocol]
+#                        [--protocol] [--fresh-session]
+#
+# `--fresh-session` starts a new browser session without the saved state file.
 #
 # Without `--protocol`, progress lines go to standard output and the SMS code
 # prompt goes to standard error. With `--protocol`, every line has a prefix
@@ -22,6 +24,10 @@ set -euo pipefail
 
 LOGIN_URL="https://www1.bmo.com/banking/digital/"
 BROWSER_SESSION="budget-sync"
+# The User-Agent header that `agent-browser` sends.
+BROWSER_USER_AGENT="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
+AppleWebKit/537.36 (KHTML, like Gecko) \
+Chrome/158.0.0.0 Safari/537.36"
 PAGE_WAIT_SECONDS=5
 DOWNLOAD_WAIT_SECONDS=10
 HISTORY_DAYS=90
@@ -37,6 +43,7 @@ SMS_PROMPT="BMO sent an SMS code. Reply with the digits."
 NUMBER_PATTERN='^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$'
 
 PROTOCOL=0
+FRESH_SESSION=0
 STATE_DIR=""
 FROM_DATE=""
 DATE_STYLE=""
@@ -55,7 +62,7 @@ CONFIG_ERROR=""
 usage() {
     cat >&2 <<'EOF'
 usage: budget_sync_bmo [--state-dir DIR] [--from-date YYYY-MM-DD]
-                       [--protocol]
+                       [--protocol] [--fresh-session]
 EOF
 }
 
@@ -256,8 +263,13 @@ open_login_page() {
     # a new browser with the download path.
     agent-browser close >/dev/null 2>&1 || true
     sleep 1
-    local -a open_options=(--download-path "$STATE_DIR")
-    if [ -f "$session_file" ]; then
+    local -a open_options=(
+        --download-path "$STATE_DIR"
+        --user-agent "$BROWSER_USER_AGENT"
+    )
+    if [ "$FRESH_SESSION" = "1" ]; then
+        log "Starting a new browser session without the saved state"
+    elif [ -f "$session_file" ]; then
         open_options+=(--state "$session_file")
     fi
     ab "${open_options[@]}" open "$LOGIN_URL"
@@ -556,6 +568,10 @@ while (( $# > 0 )); do
             ;;
         --protocol)
             PROTOCOL=1
+            shift
+            ;;
+        --fresh-session)
+            FRESH_SESSION=1
             shift
             ;;
         -h | --help)
