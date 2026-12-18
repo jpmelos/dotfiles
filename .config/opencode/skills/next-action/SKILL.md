@@ -94,5 +94,4 @@ point. If an item has no further action, state that fact under the item.
     or as a name in a forge such as GitHub.
   - Suggest one branch name.
 
-Do not implement anything. Do not change tracker state. Do not run compilers,
-linters, or tests.
+Do not implement anything. Do not change tracker state.

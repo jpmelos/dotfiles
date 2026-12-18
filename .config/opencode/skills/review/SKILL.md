@@ -228,6 +228,4 @@ snippets for inspiration.
 
 ## Constraints and target
 
-Do not run compilers, linters, or tests.
-
 The target can be empty.

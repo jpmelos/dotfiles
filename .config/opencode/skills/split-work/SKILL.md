@@ -95,8 +95,6 @@ Confirm that no planned change remains uncommitted.
 
 Review the Git history for the new commits to confirm the story order.
 
-Do not run compilers, linters, or tests.
-
 Present the ordered list of new micro-commits with titles and new branches.
 Describe what the user can now do with the new history. For each PR group,
 present one PR title and one PR description.

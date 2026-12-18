@@ -174,6 +174,8 @@
   - To run tests, run `ai_tests`. Call `ai_tests -h` to see how to use it.
   - If the commands fail to run, report that you can't run the linters or
     tests.
+- Do not run compilers, linters, or tests when the task only analyzes, plans,
+  reviews, or splits work.
 - Regarding `git`:
   - Do not create commits and do not stage changes during implementation work,
     unless the user asks you to. Leave all the work unstaged.
