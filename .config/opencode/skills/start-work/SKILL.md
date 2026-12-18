@@ -107,11 +107,7 @@ base ref when you used one. Report the prompt that you passed to the new agent.
 ## 4. Current directory flow
 
 When the user did not ask for a new worktree, start the requested work in the
-current working directory. Here the current agent carries out the requested
-work itself.
+current working directory. The current agent carries out the requested work
+itself. Follow any instructions from the user.
 
-When the requested work starts with `/` or `@`, call that command or skill
-first. Follow any instructions from the user.
-
-Carry out the requested work in the current working directory. Report the
-result in the chat.
+Report the result.
