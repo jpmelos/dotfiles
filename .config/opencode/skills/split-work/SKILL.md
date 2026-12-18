@@ -35,8 +35,6 @@ Group the change into small modular self-contained units. Apply these rules:
 Write one commit message per micro-commit. Apply these rules:
 
 - Use imperative mood for the title.
-- Use single backticks for identifiers in the message.
-- Never use double backticks in the message.
 - Describe what the micro-commit does and why it matters.
 
 When the user asks only for a commit subject line, apply the commit message

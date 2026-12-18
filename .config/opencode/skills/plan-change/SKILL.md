@@ -163,8 +163,7 @@ full. Provide enough detail so that a junior engineer understands the purpose
 and the core logic. Number requirements for easy reference. Use concrete
 examples where they help.
 
-Use single backticks for identifiers. Write real newlines, not escape
-sequences. Keep American spelling.
+Write real newlines, not escape sequences.
 
 ## 5. Output
 
