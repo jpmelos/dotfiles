@@ -70,19 +70,17 @@ Apply these rules:
 - Use source code, the tracker, Slack, GitHub, or linked records.
 - If the reference is not a list, order candidates from most urgent to least
   urgent.
-- If the reference is a list, determine next actions for each item separately.
-- If the reference is a list, do not merge actions across items into one global
-  order.
-- If the reference is a list, order items as they appear in the list.
-- If the reference is a list, order actions within each item from most urgent
-  to least urgent.
+- If the reference is a list:
+  - Determine next actions for each item separately.
+  - Do not merge actions across items into one global order.
+  - Order items as they appear in the list.
+  - Order actions within each item from most urgent to least urgent.
 
 ## 4. Output
 
 If the reference is not a list, present a short summary of the current state.
-If the reference is not a list, present an ordered list of next actions. For
-each action, give identifier and title, reason it ranks there, blockers if any,
-and a concrete entry point.
+Then present an ordered list of next actions. For each action, give identifier
+and title, reason it ranks there, blockers if any, and a concrete entry point.
 
 If the reference is a list, present a short summary of the list state. Then
 present one section for each item in list order. For each item, give identifier
