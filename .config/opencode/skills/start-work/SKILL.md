@@ -23,8 +23,8 @@ When the requested work starts with `/` or `@`, the first token names a command
 or a skill. Pass the rest of the requested work to that command or skill as its
 arguments. Your first action is a call to that command or skill.
 
-When the requested work is a description written directly in the arguments,
-the arguments are the source.
+When the requested work is a description written directly in the arguments, the
+arguments are the source.
 
 ## 2. Choose where to start
 
@@ -65,9 +65,9 @@ by its canonical reference. Example prompts:
 - `Implement ORG-2718.`
 - `Implement https://github.com/org/repo/issues/123.`
 
-When the user writes the description of the requested work directly instead of a
-reference, pass it on to the new agent. You can rephrase it if that improves how
-it is described.
+When the user writes the description of the requested work directly instead of
+a reference, pass it on to the new agent. You can rephrase it if that improves
+how it is described.
 
 If the requested work is incomplete, let the new agent do all the research, ask
 the questions, etc. Do not put steps of the requested work in the prompt. The

@@ -121,8 +121,8 @@ in every review.
 
 ### Overview
 
-Provide a detailed explanation of what the changes do. If you can determine
-why the changes are useful, explain that too. In a review of files, explain the
+Provide a detailed explanation of what the changes do. If you can determine why
+the changes are useful, explain that too. In a review of files, explain the
 contents of the files and why the files are needed. Read any files that you
 need for the review. Think very hard.
 

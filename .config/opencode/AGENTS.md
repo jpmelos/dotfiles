@@ -93,9 +93,9 @@
 - If the PR covers only part of the issue, start the PR body with
   `Related to <issue tracker link>.` on the first line instead.
 - If the PR has no link to an issue, omit this line.
-- If the PR holds several commits, add
-  `Commit-by-commit review can help.` in a new paragraph directly below the
-  link line, or as the first paragraph when no link line exists.
+- If the PR holds several commits, add `Commit-by-commit review can help.` in a
+  new paragraph directly below the link line, or as the first paragraph when no
+  link line exists.
 - Start each body with a section named "What" after any PR preamble lines
   above. It must contain the change from the user perspective, or from the
   business perspective when there is no user-facing change but the change still
@@ -238,8 +238,7 @@ that need clicks, text entry, or login.
     words. Break longer chains with prepositions ("the timeout value for the
     connection pool"). Delete words that carry no fact: simply, seamlessly,
     robust, powerful, comprehensive, leverage, "in order to", "it is worth
-    noting".
-    Replace: utilize → use, prior to → before, in the event that → if,
+    noting". Replace: utilize → use, prior to → before, in the event that → if,
     e.g. → for example. American spelling.
   - WARNINGS. Command or condition first, then the risk: "Do not run this
     against production. The command deletes rows."
