@@ -37,9 +37,6 @@ Merge the new behavior into the files from section 2. Apply each rule below.
 
 - Keep each rule in one place. Do not repeat a rule in two files.
 - Move a rule to a better location when one exists. Do not copy it.
-- Put general rules in `.config/opencode/AGENTS.md`.
-- Put workflow rules in the skill for that workflow.
-- Put only the trigger in a command.
 - Allow a small amount of repetition only when it keeps the file structure
   clear. Never duplicate a complete procedure.
 - Change an existing rule in place. Do not append a rule that contradicts it.
