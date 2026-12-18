@@ -14,6 +14,7 @@ import datetime
 import importlib.util
 import inspect
 import json
+import mimetypes
 import os
 import re
 import shlex
@@ -261,7 +262,8 @@ def main(
 
     \b
     Task context:
-      ctx.say(text) sends a message. ctx.ask(prompt, pattern, timeout)
+      ctx.say(text) sends a message. ctx.send_photo(path) sends the local
+      image file at path to the chat. ctx.ask(prompt, pattern, timeout)
       sends a prompt and waits for a reply that fully matches the regex.
       A mismatch asks again within the same wait. A timeout stops the task
       and runs shutdown with reason timeout. ctx.load_state, ctx.save_state,
@@ -680,24 +682,85 @@ def is_retryable_api_error(error):
 # -----------------------------------------------------------------------------
 
 
+def build_multipart_form(fields, file_field, file_path, content, boundary):
+    # Returns a multipart/form-data body with text `fields` and one file.
+    chunks = []
+    for name, value in fields.items():
+        if value is None:
+            continue
+        chunks.append(f"--{boundary}\r\n".encode("ascii"))
+        chunks.append(
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode(
+                "utf-8"
+            )
+        )
+        chunks.append(str(value).encode("utf-8"))
+        chunks.append(b"\r\n")
+    filename = os.path.basename(file_path) or "upload"
+    filename = filename.replace('"', "_")
+    filename = filename.replace("\r", "_").replace("\n", "_")
+    content_type = (
+        mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    )
+    chunks.append(f"--{boundary}\r\n".encode("ascii"))
+    chunks.append(
+        (
+            f'Content-Disposition: form-data; name="{file_field}"; '
+            f'filename="{filename}"\r\n'
+        ).encode("utf-8")
+    )
+    chunks.append(f"Content-Type: {content_type}\r\n\r\n".encode("ascii"))
+    chunks.append(content)
+    chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode("ascii"))
+    return b"".join(chunks)
+
+
 class TelegramApi:
     def __init__(self, token, http_timeout=45.0):
         self.base_url = f"https://api.telegram.org/bot{token}/"
         self.http_timeout = http_timeout
 
-    def call(self, method, params=None, http_timeout=None):
+    def call(
+        self,
+        method,
+        params=None,
+        http_timeout=None,
+        file_path=None,
+        file_field="photo",
+    ):
         # Every Telegram API request retries transient failures at least
         # API_MAX_RETRIES times. The backoff starts at
         # API_RETRY_INITIAL_DELAY, doubles every iteration, and maxes out at
         # API_RETRY_MAX_DELAY. Rate limiting and server errors retry, other
         # client errors raise at once.
+        headers = {"Content-Type": "application/json"}
         body = json.dumps(params or {}).encode("utf-8")
+        if file_path is not None:
+            try:
+                with open(file_path, "rb") as handle:
+                    content = handle.read()
+            except OSError as error:
+                raise BotError(
+                    f"cannot read {file_path}: {error}"
+                ) from error
+            boundary = f"----telegram-bot-{os.urandom(16).hex()}"
+            body = build_multipart_form(
+                params or {},
+                file_field,
+                file_path,
+                content,
+                boundary,
+            )
+            headers = {
+                "Content-Type": f"multipart/form-data; boundary={boundary}"
+            }
         timeout = self.http_timeout if http_timeout is None else http_timeout
         for attempt in range(API_MAX_RETRIES + 1):
             request = urllib.request.Request(
                 self.base_url + method,
                 data=body,
-                headers={"Content-Type": "application/json"},
+                headers=headers,
                 method="POST",
             )
             try:
@@ -1681,6 +1744,13 @@ class TaskContext:
         self._check()
         return self._bot.send_text(self._record.chat_id, text)
 
+    def send_photo(self, path, caption=None):
+        photo_path = os.fspath(path)
+        self._check()
+        return self._bot.send_photo(
+            self._record.chat_id, photo_path, caption=caption
+        )
+
     def ask(self, prompt, pattern=None, timeout=None):
         if not isinstance(prompt, str):
             prompt = str(prompt)
@@ -2249,6 +2319,22 @@ class Bot:
             ):
                 last_id = result["message_id"]
         return last_id
+
+    def send_photo(self, chat_id, photo_path, caption=None):
+        params = {"chat_id": chat_id}
+        if caption:
+            params["caption"] = str(caption)
+        result = self.api.call(
+            "sendPhoto",
+            params,
+            file_path=photo_path,
+            file_field="photo",
+        )
+        if isinstance(result, dict) and isinstance(
+            result.get("message_id"), int
+        ):
+            return result["message_id"]
+        return None
 
     def try_send(self, chat_id, text):
         try:

@@ -1,0 +1,631 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Download the BMO statements with `agent-browser`. The Telegram task and a
+# person on the host run the same browser steps. The script saves the session,
+# the chequing statement, the credit card statement, and the error screenshot
+# in the state directory.
+#
+# Usage: budget_sync_bmo [--state-dir DIR] [--from-date YYYY-MM-DD]
+#                        [--protocol]
+#
+# Without `--protocol`, progress lines go to standard output and the SMS code
+# prompt goes to standard error. With `--protocol`, every line has a prefix
+# that the task reads as the script runs:
+#   SAY <text>             Send <text> to the chat.
+#   LOG <text>             Write <text> to the bot log.
+#   ASK_CODE <text>        Ask for the SMS code with <text>, then read it from
+#                          standard input.
+#   SCREENSHOT <path>      Print the path of the saved failure screenshot.
+#   BALANCE <name> <value> Print one current balance, or `NONE` when the page
+#                          shows no balance that the script can read.
+
+LOGIN_URL="https://www1.bmo.com/banking/digital/"
+BROWSER_SESSION="budget-sync"
+PAGE_WAIT_SECONDS=5
+DOWNLOAD_WAIT_SECONDS=10
+HISTORY_DAYS=90
+DEFAULT_FROM_DATE="2026-10-01"
+FORM_DATE_FORMAT="%m/%d/%Y"
+CSV_FORMAT="Spreadsheet (CSV format)"
+COOKIE_BUTTON='button[id="onetrust-accept-btn-handler"]'
+SMS_OPTION_NAME="SMS text ••• - ••• -"
+VERIFICATION_CONSENT_NAME="IMPORTANT: This code grants access to your \
+accounts. It should always be kept private. To proceed, you must confirm you \
+will not provide this verification code to anyone."
+SMS_PROMPT="BMO sent an SMS code. Reply with the digits."
+NUMBER_PATTERN='^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$'
+
+PROTOCOL=0
+STATE_DIR=""
+FROM_DATE=""
+DATE_STYLE=""
+BROWSER_OPENED=0
+SESSION_SAVED=0
+TAKE_SCREENSHOT=0
+FAIL_REPORTED=0
+CAPTURE_OUTPUT=""
+BALANCE_VALUE=""
+CHEQUING_BALANCE=""
+CREDIT_CARD_BALANCE=""
+ASK_CODE_RESULT=""
+CONFIG_VALUE=""
+CONFIG_ERROR=""
+
+usage() {
+    cat >&2 <<'EOF'
+usage: budget_sync_bmo [--state-dir DIR] [--from-date YYYY-MM-DD]
+                       [--protocol]
+EOF
+}
+
+log() {
+    if (( PROTOCOL )); then
+        printf 'LOG %s\n' "$1"
+    else
+        printf '%s\n' "$1" >&2
+    fi
+}
+
+say() {
+    if (( PROTOCOL )); then
+        printf 'SAY %s\n' "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+fail() {
+    local message="$1"
+    FAIL_REPORTED=1
+    TAKE_SCREENSHOT=1
+    printf '%s\n' "$message" >&2
+    exit 1
+}
+
+report_unexpected_error() {
+    local status=$?
+    if (( FAIL_REPORTED == 0 )); then
+        TAKE_SCREENSHOT=1
+        FAIL_REPORTED=1
+        printf 'budget_sync_bmo: command failed with exit status %s\n' \
+            "$status" >&2
+    fi
+}
+
+cleanup() {
+    local status=$?
+    set +e
+    trap - EXIT ERR TERM INT HUP
+    if (( BROWSER_OPENED )); then
+        if (( status != 0 && TAKE_SCREENSHOT )); then
+            if agent-browser screenshot --full --annotate \
+                "$screenshot_file" >/dev/null 2>&1; then
+                if (( PROTOCOL )); then
+                    printf 'SCREENSHOT %s\n' "$screenshot_file"
+                fi
+                log "Screenshot of the browser saved to ${screenshot_file}"
+            else
+                log "Warning: failed to take a screenshot of the browser"
+            fi
+        fi
+        if (( SESSION_SAVED == 0 )); then
+            if agent-browser state save "$session_file" \
+                >/dev/null 2>&1; then
+                chmod 600 "$session_file" >/dev/null 2>&1 || true
+            else
+                log "Warning: browser session save failed"
+            fi
+        fi
+    fi
+    agent-browser close >/dev/null 2>&1 || true
+    exit "$status"
+}
+
+read_config_text() {
+    local path="$1"
+    CONFIG_VALUE=""
+    CONFIG_ERROR=""
+    if ! command -v jc >/dev/null 2>&1; then
+        CONFIG_ERROR="cannot run jc: command not found"
+        return 1
+    fi
+    if ! command -v jq >/dev/null 2>&1; then
+        CONFIG_ERROR="cannot run jq: command not found"
+        return 1
+    fi
+    local output status=0
+    output=$(jc get "$path" 2>&1) || status=$?
+    if (( status != 0 )); then
+        local detail
+        detail=$(printf '%s' "$output" | tr '\n' ' ' \
+            | sed 's/[[:space:]]*$//')
+        if [ -z "$detail" ]; then
+            detail="no error message from jc"
+        fi
+        CONFIG_ERROR="cannot read ~/config.json: $detail"
+        return 1
+    fi
+    local type
+    if ! type=$(printf '%s' "$output" | jq -r 'type' 2>/dev/null) \
+        || [ -z "$type" ]; then
+        CONFIG_ERROR="jc returned invalid JSON for $path"
+        return 1
+    fi
+    case "$type" in
+        null)
+            CONFIG_ERROR="$path not found in ~/config.json"
+            return 1
+            ;;
+        string) ;;
+        *)
+            CONFIG_ERROR="$path in ~/config.json is not text"
+            return 1
+            ;;
+    esac
+    local value
+    if ! value=$(printf '%s' "$output" | jq -r '.' 2>/dev/null) \
+        || [ -z "$value" ]; then
+        if [ -z "$value" ]; then
+            CONFIG_ERROR="$path not found in ~/config.json"
+        else
+            CONFIG_ERROR="jc returned invalid JSON for $path"
+        fi
+        return 1
+    fi
+    CONFIG_VALUE="$value"
+    return 0
+}
+
+show_failed_command() {
+    local status="$1"
+    shift
+    local description
+    description=$(printf '%q ' "$@")
+    description="${description% }"
+    fail "\`${description}\` failed with exit status ${status}"
+}
+
+ab() {
+    if ! command -v agent-browser >/dev/null 2>&1; then
+        fail "cannot run agent-browser: command not found"
+    fi
+    local -a cmd=(agent-browser)
+    local -a shown=(agent-browser)
+    local has_hidden=0
+    while (( $# > 0 )); do
+        if [ "$1" = "--hidden" ]; then
+            if (( $# < 2 )); then
+                fail "ab called with a missing hidden value"
+            fi
+            has_hidden=1
+            cmd+=("$2")
+            shown+=("<hidden>")
+            shift 2
+        else
+            cmd+=("$1")
+            shown+=("$1")
+            shift
+        fi
+    done
+    local status=0
+    if (( has_hidden )); then
+        "${cmd[@]}" >/dev/null 2>&1 || status=$?
+    else
+        "${cmd[@]}" >&2 || status=$?
+    fi
+    if (( status != 0 )); then
+        show_failed_command "$status" "${shown[@]}"
+    fi
+}
+
+ab_capture() {
+    if ! command -v agent-browser >/dev/null 2>&1; then
+        fail "cannot run agent-browser: command not found"
+    fi
+    local -a cmd=(agent-browser)
+    local -a shown=(agent-browser)
+    while (( $# > 0 )); do
+        if [ "$1" = "--hidden" ]; then
+            if (( $# < 2 )); then
+                fail "ab_capture called with a missing hidden value"
+            fi
+            cmd+=("$2")
+            shown+=("<hidden>")
+            shift 2
+        else
+            cmd+=("$1")
+            shown+=("$1")
+            shift
+        fi
+    done
+    local status=0
+    CAPTURE_OUTPUT=$("${cmd[@]}") || status=$?
+    if (( status != 0 )); then
+        show_failed_command "$status" "${shown[@]}"
+    fi
+}
+
+ab_succeeds() {
+    agent-browser "$@" >/dev/null 2>&1
+}
+
+open_login_page() {
+    log "Opening the login page"
+    # Close the browser that an earlier run left open, so that `open` launches
+    # a new browser with the download path.
+    agent-browser close >/dev/null 2>&1 || true
+    sleep 1
+    local -a open_options=(--download-path "$STATE_DIR")
+    if [ -f "$session_file" ]; then
+        open_options+=(--state "$session_file")
+    fi
+    ab "${open_options[@]}" open "$LOGIN_URL"
+    BROWSER_OPENED=1
+    sleep "$PAGE_WAIT_SECONDS"
+    say "Opened the browser in the BMO login page."
+}
+
+accept_cookies() {
+    log "Accepting cookies"
+    ab_capture get count "$COOKIE_BUTTON"
+    local output="$CAPTURE_OUTPUT"
+    local number
+    number=$(printf '%s' "$output" | tr -d '[:space:]')
+    if ! [[ "$number" =~ ^[0-9]+$ ]]; then
+        local shown_output
+        shown_output=$(printf '%s' "$output" \
+            | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        local message
+        message="\`agent-browser get count '${COOKIE_BUTTON}'\` printed"
+        message="${message} '${shown_output}', expected a number"
+        fail "$message"
+    fi
+    if (( number > 0 )); then
+        ab click "$COOKIE_BUTTON"
+    fi
+    sleep "$PAGE_WAIT_SECONDS"
+    say "Accepted cookies."
+}
+
+log_in() {
+    log "Logging in"
+    ab fill 'input[id^="username-input"]' --hidden "$username"
+    ab fill 'input[id^="password-input"]' --hidden "$password"
+    ab find role button click --name "SIGN IN"
+    sleep "$PAGE_WAIT_SECONDS"
+    say "Logged in successfully."
+}
+
+ask_code() {
+    local code=""
+    if (( PROTOCOL )); then
+        printf 'ASK_CODE %s\n' "$SMS_PROMPT"
+        if ! IFS= read -r code; then
+            fail "no verification code received"
+        fi
+        code="${code%$'\r'}"
+        if ! [[ "$code" =~ ^[0-9]+$ ]]; then
+            fail "verification code is not digits"
+        fi
+    else
+        while :; do
+            printf '%s\n' "$SMS_PROMPT" >&2
+            if ! IFS= read -r code; then
+                fail "no verification code received"
+            fi
+            code="${code%$'\r'}"
+            if [[ "$code" =~ ^[0-9]+$ ]]; then
+                break
+            fi
+            printf 'Reply with the digits.\n' >&2
+        done
+    fi
+    ASK_CODE_RESULT="$code"
+}
+
+pass_verification() {
+    log "Checking for 2FA"
+    if ab_succeeds find role radio text --name "SMS text"; then
+        ab find role radio click --name "$SMS_OPTION_NAME"
+        ab find role checkbox click --name "$VERIFICATION_CONSENT_NAME"
+        ab find role button click --name "SEND CODE"
+        sleep "$PAGE_WAIT_SECONDS"
+        ask_code
+        ab find role spinbutton fill --hidden "$ASK_CODE_RESULT" \
+            --name "Enter verification code"
+        ab find role button click --name "CONFIRM"
+        sleep "$PAGE_WAIT_SECONDS"
+        say "Passed verification."
+    else
+        say "No verification needed."
+    fi
+    sleep "$PAGE_WAIT_SECONDS"
+}
+
+extract_current_balance() {
+    LC_ALL=C awk '
+        {
+            buffer = buffer $0 "\n"
+        }
+        END {
+            marker = "StaticText \"Current balance\""
+            start = index(buffer, marker)
+            if (start == 0) {
+                exit 1
+            }
+            rest = substr(buffer, start + length(marker))
+            needle = "StaticText \""
+            while ((at = index(rest, needle)) > 0) {
+                rest = substr(rest, at + length(needle))
+                quote = index(rest, "\"")
+                if (quote == 0) {
+                    exit 1
+                }
+                value = substr(rest, 1, quote - 1)
+                if (index(value, "$") > 0) {
+                    print value
+                    exit 0
+                }
+                rest = substr(rest, quote + 1)
+            }
+            exit 1
+        }
+    '
+}
+
+read_balance() {
+    local label="$1"
+    local inverted="$2"
+    ab_capture snapshot
+    local snapshot="$CAPTURE_OUTPUT"
+    local raw=""
+    raw=$(printf '%s\n' "$snapshot" | extract_current_balance) || raw=""
+    local cleaned=""
+    if [ -n "$raw" ]; then
+        cleaned=$(printf '%s' "$raw" | tr -d '[:space:]$,')
+        if ! [[ "$cleaned" =~ $NUMBER_PATTERN ]]; then
+            cleaned=""
+        fi
+    fi
+    if [ -z "$cleaned" ]; then
+        local warning="Warning: cannot read the current balance of the"
+        log "${warning} ${label} page"
+        say "Cannot read the current balance of the ${label} page."
+        BALANCE_VALUE=""
+        return 0
+    fi
+    if [ "$inverted" = "1" ]; then
+        if [[ "$cleaned" == -* ]]; then
+            cleaned="${cleaned#-}"
+        elif [[ "$cleaned" == +* ]]; then
+            cleaned="-${cleaned#+}"
+        else
+            cleaned="-${cleaned}"
+        fi
+    fi
+    BALANCE_VALUE="$cleaned"
+}
+
+save_statement() {
+    local download_path="$1"
+    local statement_path="$2"
+    if [ ! -e "$download_path" ]; then
+        local missing="The download is missing. The download failed, or took"
+        missing="${missing} more than ${DOWNLOAD_WAIT_SECONDS} seconds"
+        fail "$missing"
+    fi
+    if [ ! -r "$download_path" ]; then
+        fail "cannot read the download: permission denied"
+    fi
+    local status=0
+    LC_ALL=C awk '
+        BEGIN { found = 0 }
+        !found && index($0, ",") > 0 { found = 1 }
+        found && $0 ~ /[^[:space:]]/ { print }
+    ' "$download_path" > "$statement_path" || status=$?
+    if (( status != 0 )); then
+        fail "cannot save the statement"
+    fi
+    chmod 600 "$statement_path" 2>/dev/null || true
+    if ! rm -f "$download_path" 2>/dev/null; then
+        fail "cannot save the statement"
+    fi
+}
+
+download_chequing_statement() {
+    log "Selecting the chequing account"
+    ab find role link click --name "Chequing"
+    sleep "$PAGE_WAIT_SECONDS"
+    read_balance "Chequing" 0
+    CHEQUING_BALANCE="$BALANCE_VALUE"
+    say "Opened chequing account."
+
+    log "Downloading the chequing account transactions"
+    ab find role link click --name "DOWNLOAD"
+    ab find role radio click --name "Transactions between these dates:"
+    local fetch_from
+    local to_date
+    fetch_from=$(form_date_before_start)
+    to_date=$(date +"$FORM_DATE_FORMAT")
+    ab find role textbox fill "$fetch_from" --name "From"
+    ab find role textbox fill "$to_date" --name "To"
+    ab select 'select[name="format"]' "$CSV_FORMAT"
+    ab click '#ba-tx-download-submit'
+    sleep "$DOWNLOAD_WAIT_SECONDS"
+
+    ab find role link click --name "EXIT"
+    save_statement "$download_file" "$chequing_file"
+    say "Chequing statement downloaded successfully."
+}
+
+download_credit_card_statement() {
+    log "Selecting the credit card"
+    ab find role link click --name "MasterCard"
+    sleep "$PAGE_WAIT_SECONDS"
+    read_balance "Credit card" 1
+    CREDIT_CARD_BALANCE="$BALANCE_VALUE"
+    say "Opened credit card."
+
+    log "Downloading the credit card transactions"
+    ab find role link click --name "DOWNLOAD"
+    ab select 'select[name="period"]' "All Available Transactions"
+    ab select 'select[name="format"]' "$CSV_FORMAT"
+    ab find role button click --name "DOWNLOAD"
+    sleep "$DOWNLOAD_WAIT_SECONDS"
+
+    save_statement "$download_file" "$credit_card_file"
+    say "Credit card statement downloaded successfully."
+}
+
+save_session() {
+    log "Saving the state"
+    ab state save "$session_file"
+    local error=""
+    if ! error=$(chmod 600 "$session_file" 2>&1); then
+        fail "cannot set the mode of the session file: ${error}"
+    fi
+    SESSION_SAVED=1
+    say "Saved the session."
+}
+
+emit_balance() {
+    local name="$1"
+    local value="$2"
+    if [ -z "$value" ]; then
+        value="NONE"
+    fi
+    if (( PROTOCOL )); then
+        printf 'BALANCE %s %s\n' "$name" "$value"
+    else
+        printf '%s balance: %s\n' "$name" "$value"
+    fi
+}
+
+detect_date_style() {
+    if date -d "2020-01-01" +%Y-%m-%d >/dev/null 2>&1; then
+        DATE_STYLE="gnu"
+    elif date -j -f "%Y-%m-%d" "2020-01-01" +%Y-%m-%d \
+        >/dev/null 2>&1; then
+        DATE_STYLE="bsd"
+    else
+        fail "cannot use date: neither -d nor -j works"
+    fi
+}
+
+history_cutoff_iso() {
+    if [ "$DATE_STYLE" = "gnu" ]; then
+        date -d "today - $HISTORY_DAYS days" +%Y-%m-%d
+    else
+        date -v-"${HISTORY_DAYS}"d +%Y-%m-%d
+    fi
+}
+
+normalize_iso_date() {
+    local value="$1"
+    if [ "$DATE_STYLE" = "gnu" ]; then
+        date -d "$value" +%Y-%m-%d 2>/dev/null
+    else
+        date -j -f "%Y-%m-%d" "$value" +%Y-%m-%d 2>/dev/null
+    fi
+}
+
+form_date_before_start() {
+    if [ "$DATE_STYLE" = "gnu" ]; then
+        date -d "$FROM_DATE - 1 day" +"$FORM_DATE_FORMAT"
+    else
+        date -v-1d -j -f "%Y-%m-%d" "$FROM_DATE" +"$FORM_DATE_FORMAT"
+    fi
+}
+
+while (( $# > 0 )); do
+    case "$1" in
+        --state-dir)
+            if (( $# < 2 )); then
+                fail "--state-dir needs a value"
+            fi
+            STATE_DIR="$2"
+            shift 2
+            ;;
+        --from-date)
+            if (( $# < 2 )); then
+                fail "--from-date needs a value"
+            fi
+            FROM_DATE="$2"
+            shift 2
+            ;;
+        --protocol)
+            PROTOCOL=1
+            shift
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            usage
+            fail "unknown argument: $1"
+            ;;
+    esac
+done
+
+if [ -z "$STATE_DIR" ]; then
+    state_base="${XDG_STATE_HOME:-$HOME/.local/state}"
+    STATE_DIR="$state_base/telegram_bot/tasks/budget_sync"
+fi
+
+detect_date_style
+if [ -z "$FROM_DATE" ]; then
+    history_from=$(history_cutoff_iso)
+    FROM_DATE="$DEFAULT_FROM_DATE"
+    if [[ "$history_from" > "$FROM_DATE" ]]; then
+        FROM_DATE="$history_from"
+    fi
+fi
+if ! [[ "$FROM_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+    fail "invalid --from-date: $FROM_DATE"
+fi
+if ! parsed_from=$(normalize_iso_date "$FROM_DATE") \
+    || [ "$parsed_from" != "$FROM_DATE" ]; then
+    fail "invalid --from-date: $FROM_DATE"
+fi
+
+if ! mkdir -p -m 700 "$STATE_DIR" 2>/dev/null; then
+    fail "cannot prepare the state directory: $STATE_DIR"
+fi
+
+session_file="$STATE_DIR/bmo_session.json"
+chequing_file="$STATE_DIR/chequing.csv"
+credit_card_file="$STATE_DIR/credit_card.csv"
+download_file="$STATE_DIR/statement.csv"
+screenshot_file="$STATE_DIR/browser-error.png"
+export AGENT_BROWSER_SESSION="$BROWSER_SESSION"
+
+trap cleanup EXIT
+trap report_unexpected_error ERR
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
+
+if read_config_text "telegram_bot.tasks.budget_sync.bmo.username"; then
+    username="$CONFIG_VALUE"
+else
+    say "Cannot log in: $CONFIG_ERROR"
+    fail "BMO credentials are missing."
+fi
+if read_config_text "telegram_bot.tasks.budget_sync.bmo.password"; then
+    password="$CONFIG_VALUE"
+else
+    say "Cannot log in: $CONFIG_ERROR"
+    fail "BMO credentials are missing."
+fi
+
+open_login_page
+accept_cookies
+log_in
+pass_verification
+download_chequing_statement
+download_credit_card_statement
+save_session
+emit_balance "chequing" "$CHEQUING_BALANCE"
+emit_balance "credit_card" "$CREDIT_CARD_BALANCE"

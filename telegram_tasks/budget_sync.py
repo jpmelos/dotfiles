@@ -5,11 +5,12 @@
 # after the name are `--no-download`, `--no-upload`, and
 # `--questrade-config-token`.
 #
-# BMO comes from `agent-browser` downloads. Wise comes from the Wise API with
-# the token in `telegram_bot.tasks.budget_sync.wise.api_key`, without a
-# browser. The Wise cache lives in the task state directory as JSON, so
-# `--no-download` reuses the last Wise fetch, same as it reuses the last BMO
-# statements. The balances cache lives there too, so `--no-download` still
+# BMO comes from the Bash script `bin/budget_sync_bmo`, which drives
+# `agent-browser` and reports progress as it runs. Wise comes from the Wise
+# API with the token in `telegram_bot.tasks.budget_sync.wise.api_key`,
+# without a browser. The Wise cache lives in the task state directory as JSON,
+# so `--no-download` reuses the last Wise fetch, same as it reuses the last
+# BMO statements. The balances cache lives there too, so `--no-download` still
 # sends the last BMO, Wise, and Questrade balances to YNAB.
 #
 # Every bank entry needs a decision in `transactions.json` in the task state:
@@ -100,10 +101,12 @@ import enum
 import io
 import json
 import os
+import queue
 import re
-import shlex
+import signal
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.parse
 import uuid
@@ -127,13 +130,13 @@ def _new_transaction_to_dict_with_null_category(self):
 
 ynab.NewTransaction.to_dict = _new_transaction_to_dict_with_null_category
 
-LOGIN_URL = "https://www1.bmo.com/banking/digital/"
-# The `agent-browser` session of this task. A session of its own keeps the
-# task from sharing a browser with other uses of `agent-browser`.
-BROWSER_SESSION = "budget-sync"
-# How long to wait for a page to load, and for a download to finish.
-PAGE_WAIT_SECONDS = 5
-DOWNLOAD_WAIT_SECONDS = 10
+# The Bash script that drives `agent-browser` through the BMO website. It
+# lives in `bin/` of the repository, so it can run by hand on the host.
+BMO_DOWNLOAD_SCRIPT = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+    "bin",
+    "budget_sync_bmo",
+)
 # How many days back the task looks. The task ignores the transactions before
 # the start date, in the statements and in YNAB.
 HISTORY_DAYS = 90
@@ -152,34 +155,13 @@ TRANSFER_MATCH_DAYS = 7
 QUESTRADE_PENDING_DAYS = 90
 # The first date of the transactions to process.
 DEFAULT_FROM_DATE = datetime.date(2026, 10, 1)
-# The forms take dates as MM/DD/YYYY.
-FORM_DATE_FORMAT = "%m/%d/%Y"
-# The bank gives this name to every statement that it sends.
-DOWNLOAD_NAME = "statement.csv"
-CSV_FORMAT = "Spreadsheet (CSV format)"
-COOKIE_BUTTON = 'button[id="onetrust-accept-btn-handler"]'
-# In the accessibility tree of the page of an account, the current balance is
-# the first text with a dollar sign after the text `Current balance`.
-CURRENT_BALANCE_PATTERN = re.compile(
-    r'StaticText "Current balance".*?StaticText "(?P<balance>[^"]*\$[^"]*)"',
-    re.DOTALL,
-)
-SMS_OPTION_NAME = "SMS text ••• - ••• -"
-VERIFICATION_CONSENT_NAME = (
-    "IMPORTANT: This code grants access to your accounts. It should always be "
-    "kept private. To proceed, you must confirm you will not provide this "
-    "verification code to anyone."
-)
 # State identifiers. Every file lives in the task state directory.
 TRANSACTIONS_ID = "transactions.json"
 CHEQUING_ID = "chequing.csv"
 CREDIT_CARD_ID = "credit_card.csv"
 WISE_ID = "wise.json"
 BALANCES_ID = "balances.json"
-DOWNLOAD_ID = "statement.csv"
-SESSION_ID = "bmo_session.json"
 TOKEN_ID = "questrade_refresh_token.txt"
-SCREENSHOT_ID = "browser-error.png"
 # When the last run finished, as an ISO timestamp. Other tasks read it to
 # check whether this task ran today.
 LAST_RUN_ID = "last_run.json"
@@ -286,10 +268,6 @@ def openai_call_with_retry(action, call):
 
 # The context of the current run. Set by `run`, read by the helpers below.
 _CTX = None
-# Whether this run opened the browser. Set by `Browser.open`, read by
-# `shutdown` so the session is saved before the browser closes, even when the
-# run is cancelled after the browser opened.
-_BROWSER_OPENED = False
 
 
 class TaskError(Exception):
@@ -416,53 +394,6 @@ def run(ctx, args=None):
     return summary
 
 
-def shutdown(ctx, reason):
-    # Saves the browser session and closes the browser that a run leaves
-    # open, whatever the outcome. The save runs first so a cancellation
-    # after the browser opened keeps the login session. Never raises, so the
-    # shutdown itself cannot fail the task.
-    ctx.log(f"shutdown: {reason}")
-    try:
-        os.environ["AGENT_BROWSER_SESSION"] = BROWSER_SESSION
-    except (OSError, ValueError, TypeError) as error:
-        ctx.log(f"browser session setup failed: {error}")
-        return
-    if _BROWSER_OPENED:
-        try:
-            session_file = ctx.state_path(SESSION_ID)
-        except (OSError, TaskError, ValueError, RuntimeError) as error:
-            ctx.log(f"browser session save skipped: {error}")
-            session_file = None
-        if session_file:
-            try:
-                parent = os.path.dirname(session_file)
-                if parent:
-                    os.makedirs(parent, mode=0o700, exist_ok=True)
-                subprocess.run(
-                    ["agent-browser", "state", "save", session_file],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=30,
-                    check=False,
-                )
-                try:
-                    os.chmod(session_file, 0o600)
-                except OSError as error:
-                    ctx.log(f"browser session chmod failed: {error}")
-            except (OSError, subprocess.SubprocessError) as error:
-                ctx.log(f"browser session save failed: {error}")
-    try:
-        subprocess.run(
-            ["agent-browser", "close"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=30,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        ctx.log(f"browser close failed: {error}")
-
-
 @click.command(
     context_settings={"help_option_names": []}, no_args_is_help=False
 )
@@ -508,11 +439,11 @@ def _log(text):
     _CTX.log(text)
 
 
-def ask_code():
+def ask_code(prompt=None):
     # Asks for the SMS verification code of the bank. The reply never reaches
     # the log. A timeout stops the task through the bot.
     return _CTX.ask(
-        "BMO sent an SMS code. Reply with the digits.",
+        prompt or "BMO sent an SMS code. Reply with the digits.",
         pattern=r"\d+",
         timeout=300,
     )
@@ -896,19 +827,15 @@ class SessionPaths:
     # cache, the bank session, the Questrade token, the transaction database,
     # and the error screenshot all persist there across runs.
     session_dir: str
-    session_file: str
     chequing_file: str
     credit_card_file: str
     wise_file: str
-    # Where the browser saves each statement that the bank sends.
-    download_file: str
-    screenshot_file: str
     # The refresh token for the Questrade API that the last run saved.
     questrade_token_file: str
 
 
 def resolve_state_files(ctx):
-    session_dir = os.path.dirname(ctx.state_path(DOWNLOAD_ID))
+    session_dir = os.path.dirname(ctx.state_path(CHEQUING_ID))
     try:
         os.makedirs(session_dir, mode=0o700, exist_ok=True)
     except OSError as error:
@@ -917,12 +844,9 @@ def resolve_state_files(ctx):
         ) from error
     return SessionPaths(
         session_dir=session_dir,
-        session_file=ctx.state_path(SESSION_ID),
         chequing_file=ctx.state_path(CHEQUING_ID),
         credit_card_file=ctx.state_path(CREDIT_CARD_ID),
         wise_file=ctx.state_path(WISE_ID),
-        download_file=ctx.state_path(DOWNLOAD_ID),
-        screenshot_file=ctx.state_path(SCREENSHOT_ID),
         questrade_token_file=ctx.state_path(TOKEN_ID),
     )
 
@@ -948,34 +872,228 @@ def record_last_run(ctx, full=True):
 
 
 def run_download(ctx, paths, start_date):
-    # Downloads the statements from the bank, and returns the balances that
-    # `download_statements` returns.
+    # Runs the Bash script that downloads the BMO statements, and returns the
+    # current balance of each account. The script reports progress as it runs.
+    command = [
+        BMO_DOWNLOAD_SCRIPT,
+        "--state-dir",
+        paths.session_dir,
+        "--from-date",
+        start_date.isoformat(),
+        "--protocol",
+    ]
     try:
-        username = read_config_text(
-            "telegram_bot.tasks.budget_sync.bmo.username"
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            start_new_session=True,
         )
-        password = read_config_text(
-            "telegram_bot.tasks.budget_sync.bmo.password"
-        )
-    except TaskError as error:
-        _say(f"Cannot log in: {error}")
-        raise TaskError("BMO credentials are missing.") from error
-
-    os.environ["AGENT_BROWSER_SESSION"] = BROWSER_SESSION
-    browser = Browser()
+    except OSError as error:
+        raise TaskError(
+            f"cannot run the BMO download script: {error}"
+        ) from error
+    balances = {}
+    screenshot = {"path": None}
+    stderr_lines = []
+    output_lines = queue.Queue()
+    stdout_thread = threading.Thread(
+        target=pump_script_lines,
+        args=(process.stdout, output_lines),
+        daemon=True,
+    )
+    stderr_thread = threading.Thread(
+        target=collect_script_errors,
+        args=(process.stderr, stderr_lines),
+        daemon=True,
+    )
+    stdout_thread.start()
+    stderr_thread.start()
     try:
-        balances = download_statements(
-            browser, paths, username, password, start_date
-        )
-    except StepError as error:
-        # Before the browser opens, there is no page to show.
-        if browser.opened:
-            take_error_screenshot(ctx, browser, paths.screenshot_file)
-        raise TaskError(str(error)) from error
-
+        while True:
+            ctx.check()
+            try:
+                line = output_lines.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if line is None:
+                break
+            handle_script_line(ctx, line, process, balances, screenshot)
+        returncode = process.wait()
+        stdout_thread.join(timeout=5)
+        stderr_thread.join(timeout=5)
+    finally:
+        if process.poll() is None:
+            terminate_bmo_script(process)
+        close_process_stream(process.stdin)
+        close_process_stream(process.stdout)
+        close_process_stream(process.stderr)
+    if returncode != 0:
+        for line in stderr_lines:
+            if line.strip():
+                ctx.log(f"bmo: {line}")
+        send_failure_screenshot(ctx, screenshot["path"])
+        messages = [line.strip() for line in stderr_lines if line.strip()]
+        if messages:
+            message = messages[-1]
+        else:
+            message = (
+                f"the BMO download script failed with exit status {returncode}"
+            )
+        raise TaskError(message)
+    for account, label in (
+        (Account.CHEQUING, "chequing"),
+        (Account.CREDIT_CARD, "credit card"),
+    ):
+        if account not in balances:
+            raise TaskError(
+                f"the BMO download script did not report the {label} balance"
+            )
     ctx.log("Statements downloaded")
     _say("Statements downloaded.")
     return balances
+
+
+def pump_script_lines(stream, lines):
+    # Copies the lines of the script to `lines`, and puts None at the end.
+    try:
+        for line in stream:
+            lines.put(line.rstrip("\r\n"))
+    except (OSError, ValueError):
+        pass
+    finally:
+        lines.put(None)
+
+
+def collect_script_errors(stream, lines):
+    # Collects the standard error of the script into `lines`.
+    try:
+        for line in stream:
+            lines.append(line.rstrip("\r\n"))
+    except (OSError, ValueError):
+        pass
+
+
+def close_process_stream(stream):
+    # Closes one pipe of the script and ignores a stream that is gone.
+    if stream is None:
+        return
+    try:
+        stream.close()
+    except (OSError, ValueError):
+        pass
+
+
+def terminate_bmo_script(process):
+    # Stops the script and its children, so the script trap can save the
+    # browser session and close the browser.
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            process.terminate()
+        except OSError:
+            pass
+    try:
+        process.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def send_failure_screenshot(ctx, screenshot_path):
+    # Sends the failure screenshot of the browser to the chat, when the
+    # script saved one.
+    if not screenshot_path:
+        return
+    if not os.path.isfile(screenshot_path):
+        ctx.log(f"Warning: failure screenshot is missing: {screenshot_path}")
+        return
+    try:
+        ctx.send_photo(screenshot_path)
+    except Exception as error:
+        if type(error).__name__ in (
+            "TaskCancelled",
+            "TaskTimeout",
+            "TaskKilled",
+        ):
+            raise
+        ctx.log(f"Warning: cannot send the failure screenshot: {error}")
+
+
+def handle_script_line(ctx, line, process, balances, screenshot):
+    # Handles one protocol line of the BMO download script.
+    if line.startswith("SAY "):
+        _say(line[4:])
+        return
+    if line.startswith("LOG "):
+        _log(line[4:])
+        return
+    if line.startswith("SCREENSHOT "):
+        path = line.split(" ", 1)[1].strip()
+        if path:
+            screenshot["path"] = path
+        return
+    if line == "ASK_CODE" or line.startswith("ASK_CODE "):
+        prompt = line[8:].strip()
+        if not prompt:
+            prompt = "BMO sent an SMS code. Reply with the digits."
+        code = ask_code(prompt)
+        try:
+            process.stdin.write(code + "\n")
+            process.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError) as error:
+            raise TaskError(
+                f"cannot send the BMO verification code: {error}"
+            ) from error
+        return
+    if line.startswith("BALANCE "):
+        record_script_balance(balances, line)
+        return
+    if line:
+        ctx.log(f"bmo: {line}")
+
+
+def record_script_balance(balances, line):
+    # Stores one balance record of the script in `balances`.
+    parts = line.split(None, 2)
+    accounts = {
+        "chequing": Account.CHEQUING,
+        "credit_card": Account.CREDIT_CARD,
+    }
+    if len(parts) != 3 or parts[0] != "BALANCE":
+        message = f"bad balance from the BMO download script: {line!r}"
+        raise TaskError(message)
+    account = accounts.get(parts[1])
+    if account is None:
+        message = f"bad balance from the BMO download script: {line!r}"
+        raise TaskError(message)
+    raw = parts[2].strip()
+    if raw == "NONE":
+        balances[account] = None
+        return
+    try:
+        amount = decimal.Decimal(raw)
+    except decimal.InvalidOperation:
+        raise TaskError(
+            f"bad balance from the BMO download script: {raw!r}"
+        ) from None
+    if not amount.is_finite():
+        raise TaskError(f"bad balance from the BMO download script: {raw!r}")
+    balances[account] = amount
 
 
 def use_last_statements(paths):
@@ -992,234 +1110,6 @@ def use_last_statements(paths):
             )
 
 
-def download_statements(browser, paths, username, password, start_date):
-    # Returns the current balance of each account. See `read_balance`.
-    open_login_page(browser, paths)
-    accept_cookies(browser)
-    log_in(browser, username, password)
-    pass_verification(browser)
-    chequing_balance = download_chequing_statement(browser, paths, start_date)
-    credit_card_balance = download_credit_card_statement(browser, paths)
-    save_session(browser, paths)
-    return {
-        Account.CHEQUING: chequing_balance,
-        Account.CREDIT_CARD: credit_card_balance,
-    }
-
-
-def open_login_page(browser, paths):
-    _log("Opening the login page")
-    # Close the browser that an earlier run left open, so that `open` launches
-    # a new browser with the download path.
-    browser.run("close", stdout=subprocess.DEVNULL)
-    time.sleep(1)
-
-    open_options = ["--download-path", paths.session_dir]
-    # Before the first successful run, there is no session file.
-    if os.path.isfile(paths.session_file):
-        open_options += ["--state", paths.session_file]
-    browser.open(LOGIN_URL, open_options)
-    time.sleep(PAGE_WAIT_SECONDS)
-    _say("Opened the browser in the BMO login page.")
-
-
-def accept_cookies(browser):
-    _log("Accepting cookies")
-    output = browser.run("get", "count", COOKIE_BUTTON, stdout=subprocess.PIPE)
-    try:
-        count = int(output)
-    except ValueError:
-        raise StepError(
-            f"`agent-browser get count` printed {output.strip()!r}, "
-            f"expected a number"
-        ) from None
-    if count > 0:
-        browser.run("click", COOKIE_BUTTON)
-    time.sleep(PAGE_WAIT_SECONDS)
-    _say("Accepted cookies.")
-
-
-def log_in(browser, username, password):
-    _log("Logging in")
-    browser.run("fill", 'input[id^="username-input"]', Secret(username))
-    browser.run("fill", 'input[id^="password-input"]', Secret(password))
-    browser.find_role("button", "click", "SIGN IN")
-    time.sleep(PAGE_WAIT_SECONDS)
-    _say("Logged in successfully.")
-
-
-def pass_verification(browser):
-    _log("Checking for 2FA")
-    if browser.succeeds("find", "role", "radio", "text", "--name", "SMS text"):
-        browser.find_role("radio", "click", SMS_OPTION_NAME)
-        browser.find_role("checkbox", "click", VERIFICATION_CONSENT_NAME)
-        browser.find_role("button", "click", "SEND CODE")
-        time.sleep(PAGE_WAIT_SECONDS)
-
-        sms_code = ask_code()
-        browser.find_role(
-            "spinbutton", "fill", "Enter verification code", Secret(sms_code)
-        )
-        browser.find_role("button", "click", "CONFIRM")
-        time.sleep(PAGE_WAIT_SECONDS)
-        _say("Passed verification.")
-    else:
-        _say("No verification needed.")
-
-    time.sleep(PAGE_WAIT_SECONDS)
-
-
-def download_chequing_statement(browser, paths, start_date):
-    # Returns the current balance of the account. See `read_balance`.
-    # Fetches from one day before `start_date` to cover boundary postings.
-    _log("Selecting the chequing account")
-    browser.find_role("link", "click", "Chequing")
-    time.sleep(PAGE_WAIT_SECONDS)
-    balance = read_balance(browser, CHEQUING_STATEMENT)
-    _say("Opened chequing account.")
-
-    _log("Downloading the chequing account transactions")
-    browser.find_role("link", "click", "DOWNLOAD")
-    browser.find_role("radio", "click", "Transactions between these dates:")
-    to_date = datetime.date.today()
-    fetch_from_date = start_date - datetime.timedelta(days=1)
-    browser.find_role(
-        "textbox", "fill", "From", fetch_from_date.strftime(FORM_DATE_FORMAT)
-    )
-    browser.find_role(
-        "textbox", "fill", "To", to_date.strftime(FORM_DATE_FORMAT)
-    )
-    browser.run("select", 'select[name="format"]', CSV_FORMAT)
-    browser.run("click", "#ba-tx-download-submit")
-    time.sleep(DOWNLOAD_WAIT_SECONDS)
-
-    browser.find_role("link", "click", "EXIT")
-    save_statement(paths.download_file, paths.chequing_file)
-    _say("Chequing statement downloaded successfully.")
-    return balance
-
-
-def download_credit_card_statement(browser, paths):
-    # Returns the current balance of the account. See `read_balance`.
-    _log("Selecting the credit card")
-    browser.find_role("link", "click", "MasterCard")
-    time.sleep(PAGE_WAIT_SECONDS)
-    balance = read_balance(browser, CREDIT_CARD_STATEMENT)
-    _say("Opened credit card.")
-
-    _log("Downloading the credit card transactions")
-    browser.find_role("link", "click", "DOWNLOAD")
-    browser.run(
-        "select", 'select[name="period"]', "All Available Transactions"
-    )
-    browser.run("select", 'select[name="format"]', CSV_FORMAT)
-    browser.find_role("button", "click", "DOWNLOAD")
-    time.sleep(DOWNLOAD_WAIT_SECONDS)
-
-    save_statement(paths.download_file, paths.credit_card_file)
-    _say("Credit card statement downloaded successfully.")
-    return balance
-
-
-def read_balance(browser, statement_format):
-    # Returns the current balance on the page of the account of
-    # `statement_format`, with the signs of `Transaction.amount`. Returns
-    # `None` when the page shows no balance that the task can read. The
-    # statements do not need the balance, so that case only logs.
-    snapshot = browser.run("snapshot", stdout=subprocess.PIPE)
-    match = CURRENT_BALANCE_PATTERN.search(snapshot)
-    balance = None if match is None else parse_balance(match["balance"])
-    if balance is None:
-        account_label = ACCOUNT_LABELS[statement_format.account]
-        _log(
-            f"Warning: cannot read the current balance "
-            f"of the {account_label} page"
-        )
-        _say(f"Cannot read the current balance of the {account_label} page.")
-        return None
-    return -balance if statement_format.inverted_amounts else balance
-
-
-def parse_balance(text):
-    # Returns the amount in `text`, such as `$6,494.68` or `- $12.00`, or
-    # `None` when `text` holds no amount.
-    try:
-        balance = decimal.Decimal(re.sub(r"[\s$,]", "", text))
-    except decimal.InvalidOperation:
-        return None
-    return balance if balance.is_finite() else None
-
-
-def save_session(browser, paths):
-    _log("Saving the state")
-    browser.run("state", "save", paths.session_file)
-    try:
-        os.chmod(paths.session_file, 0o600)
-    except OSError as error:
-        raise StepError(
-            f"cannot set the mode of the session file: {error}"
-        ) from error
-    _say("Saved the session.")
-
-
-def save_statement(download_path, statement_path):
-    # Moves the statement at `download_path` to `statement_path`. Every
-    # statement arrives under the same name, so each one must move before the
-    # next download. Removes the download afterwards, so no transient file
-    # stays in the state.
-    #
-    # Before the header row, the bank adds a line with the time of the export.
-    # It also adds empty lines around the header row. Keep only the header
-    # row, which is the first line with a comma, and the rows of the table.
-    # The lines stay bytes, so the encoding of the bank does not matter.
-    try:
-        with open(download_path, "rb") as download:
-            lines = download.readlines()
-    except FileNotFoundError:
-        raise StepError(
-            "The download is missing. The download failed, or took more "
-            f"than {DOWNLOAD_WAIT_SECONDS} seconds"
-        ) from None
-    except OSError as error:
-        raise StepError(f"cannot read the download: {error}") from error
-
-    header_found = False
-    kept_lines = []
-    for line in lines:
-        if b"," in line:
-            header_found = True
-        if header_found and line.strip():
-            kept_lines.append(line if line.endswith(b"\n") else line + b"\n")
-
-    try:
-        with open(statement_path, "wb") as statement:
-            statement.writelines(kept_lines)
-        try:
-            os.chmod(statement_path, 0o600)
-        except OSError:
-            pass
-        os.remove(download_path)
-    except OSError as error:
-        raise StepError(f"cannot save the statement: {error}") from error
-
-
-def take_error_screenshot(ctx, browser, screenshot_path):
-    # The screenshot can show account data, so it stays in the private state
-    # directory.
-    try:
-        browser.run(
-            "screenshot",
-            "--full",
-            "--annotate",
-            screenshot_path,
-            stdout=subprocess.DEVNULL,
-        )
-    except StepError:
-        ctx.log("Warning: failed to take a screenshot of the browser")
-        return
-    ctx.log("Screenshot of the browser saved to the state")
-
-
 # -----------------------------------------------------------------------------
 # Transactions.
 # -----------------------------------------------------------------------------
@@ -1231,12 +1121,6 @@ class Account(enum.IntEnum):
     CREDIT_CARD = 1
     WISE = 2
 
-
-ACCOUNT_LABELS = {
-    Account.CHEQUING: "Chequing",
-    Account.CREDIT_CARD: "Credit card",
-    Account.WISE: "Wise",
-}
 
 # Short account tags for the narrow chat report.
 ACCOUNT_TAGS = {
@@ -7251,92 +7135,3 @@ def call_ynab(action, function, *arguments, **keyword_arguments):
             )
             time.sleep(delay)
     raise TaskError(f"cannot {action}: {last_error}") from last_error
-
-
-# -----------------------------------------------------------------------------
-# Browser.
-# -----------------------------------------------------------------------------
-
-
-class StepError(TaskError):
-    # A step of the download failed.
-    pass
-
-
-@dataclass(frozen=True)
-class Secret:
-    # An argument of a command that messages must not show, such as a
-    # password. The command gets `value`, and messages show `<hidden>`.
-    value: str
-
-
-class Browser:
-    # Runs `agent-browser` commands, and records whether the browser is open.
-    # A command runs in the session that `AGENT_BROWSER_SESSION` names.
-
-    def __init__(self):
-        self.opened = False
-
-    def open(self, url, options):
-        global _BROWSER_OPENED
-        self.run(*options, "open", url)
-        self.opened = True
-        _BROWSER_OPENED = True
-
-    def find_role(self, role, action, name, *values):
-        # Runs `action` on the element with `role` and the accessible `name`.
-        self.run("find", "role", role, action, *values, "--name", name)
-
-    def run(self, *arguments, stdout=None):
-        # Runs `agent-browser` with `arguments`, and returns what it wrote on
-        # standard output when `stdout` is `subprocess.PIPE`. Raises
-        # `StepError` when the command fails.
-        result = run_agent_browser(arguments, stdout=stdout, stderr=None)
-        if result.returncode != 0:
-            raise StepError(
-                f"`{describe_command(arguments)}` failed with exit status "
-                f"{result.returncode}"
-            )
-        return result.stdout
-
-    def succeeds(self, *arguments):
-        # Runs `agent-browser` with `arguments`, without output, and returns
-        # whether it succeeded.
-        result = run_agent_browser(
-            arguments, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-        return result.returncode == 0
-
-
-def run_agent_browser(arguments, stdout, stderr):
-    command = [
-        "agent-browser",
-        *(
-            argument.value if isinstance(argument, Secret) else argument
-            for argument in arguments
-        ),
-    ]
-    try:
-        return subprocess.run(
-            command,
-            stdout=stdout,
-            stderr=stderr,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-    except OSError as error:
-        raise StepError(f"cannot run agent-browser: {error}") from error
-
-
-def describe_command(arguments):
-    # Returns the command as messages show it, with every `Secret` hidden.
-    return shlex.join(
-        [
-            "agent-browser",
-            *(
-                "<hidden>" if isinstance(argument, Secret) else argument
-                for argument in arguments
-            ),
-        ]
-    )
