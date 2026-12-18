@@ -75,8 +75,7 @@ new agent plans the work.
 
 ### 3.2. Choose a branch name
 
-Choose one branch name for the worktree. Follow the branch naming rule in the
-global instructions.
+Choose one branch name for the worktree.
 
 ### 3.3. Start the new agent
 
