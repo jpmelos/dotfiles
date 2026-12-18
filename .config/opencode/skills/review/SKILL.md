@@ -23,8 +23,7 @@ Find the kind of review first. Use the first rule that matches the target.
    kinds above. For example, "the last two commits" are the changes since
    `HEAD~2`.
 
-If no rule matches the target, ask the user in the chat what to review. Stop
-there.
+If no rule matches the target, ask the user what to review. Stop there.
 
 ## Uncommitted changes
 

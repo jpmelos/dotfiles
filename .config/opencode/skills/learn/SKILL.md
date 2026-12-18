@@ -44,7 +44,7 @@ Merge the new behavior into the files from section 2. Apply each rule below.
   clear. Never duplicate a complete procedure.
 - Change an existing rule in place. Do not append a rule that contradicts it.
 - If two rules conflict and the new behavior does not resolve the conflict, ask
-  the user in the chat which behavior to keep.
+  the user which behavior to keep.
 
 ## 4. Update and report
 

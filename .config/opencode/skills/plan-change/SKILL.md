@@ -76,8 +76,7 @@ The user can answer with short references. Example answers:
 2c I prefer Algorithm Z.
 ```
 
-Ask directly in the chat. Do not use a tool to ask. Wait for answers. Then
-proceed to the next step.
+Wait for answers. Then proceed to the next step.
 
 ## 3. Plan structure
 
