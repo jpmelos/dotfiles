@@ -46,9 +46,7 @@ Merge the new behavior into the files from section 2. Apply each rule below.
 - If two rules conflict and the new behavior does not resolve the conflict, ask
   the user which behavior to keep.
 
-## 4. Update and report
+## 4. Update the configuration
 
 Edit the correct files. Match the surrounding headings, lists, frontmatter, and
 tone.
-
-Report in the chat what the user can now do.
