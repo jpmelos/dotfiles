@@ -9,6 +9,7 @@
 # General
 
 - The user's GitHub handle is `jpmelos`.
+- Keep every title and commit subject line short, at most 50 characters.
 - When you report work, describe only what the user can now do. Never mention
   code changes, files, functions, or implementation details.
 - When you mention an issue, PR, ticket, or similar, always add a short
@@ -82,7 +83,6 @@
 - Reference prior changes by the PR URL that introduced them, not by date. For
   example, instead of "Since 2026-10-27, ...", use "Since
   https://github.com/org/repo/pull/123, ...".
-- Keep each title short, at most 50 characters.
 - Describe in the title what the change does or what the issue requests.
 - Keep each body very concise and to the point.
 - Make each body complete in isolation from parent items and related items.
