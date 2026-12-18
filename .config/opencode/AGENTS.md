@@ -52,7 +52,6 @@
 - Name files by topic, for example `testing.md`.
 - Keep each fact orthogonal to every other fact.
 - Merge facts that overlap instead of duplicating them.
-- Do not move review decisions out of `jpenv-scratch/ai-memory/reviews`.
 - Store task-specific memory in `jpenv-scratch/ai-memory/tasks`. Create the
   folder when it does not exist.
 - Name each task file with `YYYY-MM-DD-` prefix plus ticket, PR number, branch,
@@ -63,15 +62,13 @@
 - Move facts that apply to all tasks to
   `jpenv-scratch/ai-memory/tasks/index.md`.
 - Keep `index.md` as the entry point to all memory.
-- List every memory file in `index.md` except task files and review files.
+- List every memory file in `index.md` except task files.
 - Add a short summary next to each entry that states what the file holds.
 - Keep entries organized by topic.
 - Put the most important entries first.
 - Remove entries for deleted files.
 - If `jpenv-scratch/ai-memory/tasks/index.md` exists, link to it from
   `index.md`. Do not list each task file in `index.md`.
-- If `jpenv-scratch/ai-memory/reviews/index.md` exists, link to it from
-  `index.md`. Do not list each review file in `index.md`.
 
 # Titles and Descriptions
 
