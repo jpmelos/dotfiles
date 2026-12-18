@@ -121,11 +121,10 @@ in every review.
 
 ### Overview
 
-Provide a detailed explanation about what the changes are about, and if you can
-figure it out, also explain why the changes would be desirable. In a review of
-files, explain instead what the contents of the files are about, and why the
-existence of these files is warranted. Feel free to read any files you feel are
-necessary to assist you in a more comprehensive review. Think very hard.
+Provide a detailed explanation of what the changes do. If you can determine
+why the changes are useful, explain that too. In a review of files, explain the
+contents of the files and why the files are needed. Read any files that you
+need for the review. Think very hard.
 
 If you know that the change, or the work on the files, corresponds to an issue
 or a PR in a tracker (GitHub, Linear, etc), read the issue or PR. Also read the
@@ -144,7 +143,7 @@ Review checklist:
 - No exposed secrets or API keys.
 - Input is validated and sanitized.
 - Good test coverage. (Tests can be in other files.)
-- Code should have good performance characteristics.
+- Good performance characteristics.
 
 If you fix a problem from the review, always report the fix. If the fix changes
 the PR description, present an updated PR description.
@@ -183,8 +182,8 @@ copy. The user will paste each comment to the right location in the PR.
 Always include all three priority groups:
 
 - Critical issues (must fix).
-- Warnings (should fix).
-- Suggestions (consider improving).
+- Warnings (fix when possible).
+- Suggestions (improvements to consider).
 
 Number the items C1..Cn, W1..Wn, and S1..Sn. Start each group with a heading
 that holds only the item count and the class name. Use the singular for one

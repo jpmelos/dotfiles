@@ -20,7 +20,7 @@ Then read the current configuration in full:
 
 ## 2. Choose the correct location
 
-Use the first matching kind below.
+Use the first kind below that applies.
 
 - A rule, preference, or constraint that applies to every task belongs in
   `.config/opencode/AGENTS.md`.

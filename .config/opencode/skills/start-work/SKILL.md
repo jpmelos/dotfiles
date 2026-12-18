@@ -5,9 +5,8 @@ description: Start the work requested by the user in the current directory, or i
 
 Use this skill to start the work requested by the user.
 
-Creating a new worktree requires an explicit request from the user. The
-`/implement` command counts as an explicit request. Do not create a worktree
-without one.
+A new worktree requires an explicit request from the user. The `/implement`
+command counts as an explicit request. Do not create a worktree without one.
 
 ## 1. Read the arguments
 
@@ -53,12 +52,12 @@ code by itself.
 
 When the requested work starts with `/` or `@`, the prompt starts with that
 token, and the new agent invokes that command or skill first. Keep the rest of
-the requested work as the arguments of the command or skill. You're allowed to
-rephrase those arguments if that would improve how they read. Do not put
-`Implement` before the token. For example, the requested work
+the requested work as the arguments of the command or skill. You can rephrase
+those arguments if that improves how they read. Do not put `Implement` before
+the token. For example, the requested work
 `/plan Plan the migration of the settings table.` starts the new agent with the
 `/plan` command, and the command receives
-`Plan the migration of the settings table.` or a rephrasing of that.
+`Plan the migration of the settings table.` or a new version of those words.
 
 Otherwise, the prompt is one line: `Implement <task>.` Name the requested work
 by its canonical reference. Example prompts:
@@ -66,9 +65,9 @@ by its canonical reference. Example prompts:
 - `Implement ORG-2718.`
 - `Implement https://github.com/org/repo/issues/123.`
 
-When the user writes the description of the requested work directly instead of
-providing a reference, pass it on to the new agent. You're allowed to rephrase
-it if that would improve how it is described.
+When the user writes the description of the requested work directly instead of a
+reference, pass it on to the new agent. You can rephrase it if that improves how
+it is described.
 
 If the requested work is incomplete, let the new agent do all the research, ask
 the questions, etc. Do not put steps of the requested work in the prompt. The
