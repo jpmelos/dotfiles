@@ -21,8 +21,7 @@ Study the project to understand aspects relevant to the change.
   project.
 - Add these details to ticket descriptions so that work can start at once.
 
-Cite inspected code with paths relative to the repository root. Then proceed to
-the next step.
+Cite inspected code. Then proceed to the next step.
 
 ## 2. Study report and clarification questions
 
@@ -30,7 +29,7 @@ Present a report of the study before you ask questions. Include these items:
 
 - Relevant patterns and conventions from the affected area.
 - Definitions of all project-specific terms in full.
-- Cited code paths relative to the repository root.
+- Cited code paths.
 - Your current description of the problem that the plan solves.
 
 Explain the problem in full. State why it matters for the user. State what

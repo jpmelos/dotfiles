@@ -209,10 +209,9 @@ Every item must follow this format:
    `S3 [Pre-existent] — packages/app/src/home/sessions/controller.tsx:231-233`
 2. Write one blank line, then the description.
 
-Name the file path in the location relative to the project root, and add the
-line or line range where the comment belongs. For example, use `src/main.rs:45`
-or `src/lib.rs:23-56`. If the problem is not in the code (for example, the
-problem is in the PR description), mention it.
+Name the file path and the line or line range where the comment belongs. For
+example, use `src/main.rs:45` or `src/lib.rs:23-56`. If the problem is not in
+the code (for example, the problem is in the PR description), mention it.
 
 Write the description in plain prose for a human reader. Focus on behavior and
 functionality. State what is wrong, what correct behavior looks like, and why
