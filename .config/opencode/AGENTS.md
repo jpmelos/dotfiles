@@ -19,16 +19,16 @@
   expect a response in the user's turn.
 - Read facts at their source and do not guess content.
 - When you are unsure about the codebase, ask the user for clarification.
-- When planning (writing plans, specs, etc.), discuss the plan in the chat.
+- When you write a plan, a spec, or a similar document, discuss it in the chat.
   *Never* write it to a file unless the user explicitly asks you to.
 - The project root is *always* the current working directory.
 - When you need a temporary file that will not be committed, or when you need
   to share a file with the user, create it under `jpenv-scratch` in the project
   root.
-- When citing code paths, *always* use paths *relative* to the project root,
-  including the most relevant lines when applicable.
+- When you cite code paths, *always* use paths *relative* to the project root.
+  Include the most relevant lines when applicable.
   - For example: src/main.rs, src/main.rs:45, or src/lib.rs:23-56.
-  - When referring to code outside the current working directory, use `..`
+  - When you refer to code outside the current working directory, use `..`
     prefixes as needed.
 
 # Project memory
@@ -51,7 +51,7 @@
 - Create a new file only for a distinct topic.
 - Name files by topic, for example `testing.md`.
 - Keep each fact orthogonal to every other fact.
-- Merge facts that overlap instead of duplicating them.
+- Merge facts that overlap. Do not duplicate them.
 - Store task-specific memory in `jpenv-scratch/ai-memory/tasks`. Create the
   folder when it does not exist.
 - Name each task file with `YYYY-MM-DD-` prefix plus ticket, PR number, branch,
@@ -94,11 +94,11 @@
   `Related to <issue tracker link>.` on the first line instead.
 - If the PR has no link to an issue, omit this line.
 - If the PR holds several commits, add
-  `Reviewing commit by commit may be easiest.` in a new paragraph directly
-  below the link line, or as the first paragraph when no link line exists.
+  `Commit-by-commit review can help.` in a new paragraph directly below the
+  link line, or as the first paragraph when no link line exists.
 - Start each body with a section named "What" after any PR preamble lines
-  above. It should contain the change from the user perspective, or from the
-  business perspective when there's no user-facing change but the change still
+  above. It must contain the change from the user perspective, or from the
+  business perspective when there is no user-facing change but the change still
   has some internal business impact.
 - Explain in that section the change from a user and business view.
 - Omit from that section symbols, file paths, line numbers, mathematical
@@ -150,7 +150,7 @@
   docstrings about planned work, future features, or concepts that are not in
   the codebase yet. A reader who sees only the current code, and knows nothing
   about the plan behind it, must understand the text fully.
-- Document only the unit you are writing. *Never* describe the behavior or the
+- Document only the unit you write. *Never* describe the behavior or the
   implementation of another function, class, module, or layer in a comment or
   docstring. Name it and let the reader go read it there. Crossed descriptions
   couple the layers and go stale.
@@ -170,7 +170,7 @@
   instructions.
   - To lint, run `ai_lint`. Call `ai_lint -h` to see how to use it.
   - To run tests, run `ai_tests`. Call `ai_tests -h` to see how to use it.
-  - If the commands fail to run, report that you can't run the linters or
+  - If the commands fail to run, report that you cannot run the linters or
     tests.
 - Do not run compilers, linters, or tests when the task only analyzes, plans,
   reviews, or splits work.
@@ -204,13 +204,13 @@ that need clicks, text entry, or login.
 
 # Environment
 
-- You are running inside a Docker container.
+- You work inside a Docker container.
 - Source code for projects mentioned to you or dependencies of the current
-  project may be available under `~/devel`. Projects are either directly inside
-  `~/devel` or organized in subdirectories named after the owning organization.
-  Use these to inspect dependency interfaces, types, or behavior. Always verify
-  the checked-out version is compatible with what the current project uses
-  before relying on it.
+  project can exist under `~/devel`. Projects are either directly inside
+  `~/devel` or organized in subdirectories named after the organization that
+  owns them. Use these to inspect dependency interfaces, types, or behavior.
+  Always verify the checked-out version is compatible with what the current
+  project uses before you rely on it.
 
 # Writing style
 
@@ -225,26 +225,27 @@ that need clicks, text entry, or login.
   - VERBS. Use only: infinitive, imperative, simple present, simple past,
     simple future, past participle as adjective. No present perfect ("has
     completed" → "completed"). No "-ing" verb forms ("making it easy" → new
-    sentence). Active voice; passive only in descriptions when the agent is
-    unknown. Approved modals: can, will, must. Banned: should, would, may,
-    might, could. For "should": write "must" if required, delete if optional.
+    sentence). Use active voice. Use passive voice only in descriptions when
+    the agent is unknown. Approved modals: can, will, must. Banned: should,
+    would, may, might, could. For "should": write "must" if required, delete if
+    optional.
   - SENTENCES. Keep complete grammar: no contractions, keep articles, keep
     "that" ("make sure that the file exists"). Put conditions before commands,
     with a comma: "If the test fails, read the log." No semicolons — write two
     sentences. Use a vertical list for more than two items or steps.
   - WORDS. One word, one meaning, for the whole document: pick one of
-    check/verify/confirm and keep it. Noun chains of maximum three words; break
-    longer ones with prepositions ("the timeout value for the connection
-    pool"). Delete words that carry no fact: simply, seamlessly, robust,
-    powerful, comprehensive, leverage, "in order to", "it is worth noting".
-    Replace: utilize → use, prior to → before, in the event that → if, e.g. →
-    for example. American spelling.
+    check/verify/confirm and keep it. Noun chains have a maximum of three
+    words. Break longer chains with prepositions ("the timeout value for the
+    connection pool"). Delete words that carry no fact: simply, seamlessly,
+    robust, powerful, comprehensive, leverage, "in order to", "it is worth
+    noting". Replace: utilize → use, prior to → before, in the event that → if,
+    e.g. → for example. American spelling.
   - WARNINGS. Command or condition first, then the risk: "Do not run this
     against production. The command deletes rows."
   - NEVER TOUCH. Code blocks, identifiers, CLI commands, file paths, quoted
     error messages, product names. Each counts as one word toward sentence
     limits.
-  - SELF-CHECK before returning: scan for contractions, "has been", "should",
+  - SELF-CHECK before you reply: scan for contractions, "has been", "should",
     "making", semicolons. Count words in your three longest sentences and split
     any over the limit. Collapse synonym rotation.
   - Do not apply these rules to marketing copy or brand writing.
