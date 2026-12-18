@@ -5,8 +5,9 @@ description: Start the work requested by the user in the current directory, or i
 
 Use this skill to start the work requested by the user.
 
-Creating a new worktree requires an explicit request from the user. Do not
-create a worktree without one.
+Creating a new worktree requires an explicit request from the user. The
+`/implement` command counts as an explicit request. Do not create a worktree
+without one.
 
 ## 1. Read the arguments
 
