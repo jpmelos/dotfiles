@@ -175,8 +175,11 @@
 - Do not run compilers, linters, or tests when the task only analyzes, plans,
   reviews, or splits work.
 - Regarding `git`:
-  - Do not create commits and do not stage changes during implementation work,
-    unless the user asks you to. Leave all the work unstaged.
+  - Never change the Git history or the staging area unless the user explicitly
+    asks you to. For example, do not add to the staging area, remove from the
+    staging area, create a commit, continue a rebase, reset history, or rewrite
+    a commit. If the user says nothing, leave any changes you make uncommitted
+    and unstaged.
   - When the user asks you to create commits, pass `--no-gpg-sign --no-verify`
     to `git commit` every time. The flags stop the commit signature and the
     commit checks.
