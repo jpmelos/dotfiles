@@ -23,9 +23,8 @@ When the requested work starts with `/` or `@`, the first token names a command
 or a skill. Pass the rest of the requested work to that command or skill as its
 arguments. Your first action is a call to that command or skill.
 
-Read the requested work at its source. Do not guess its content. When the
-requested work is a description written directly in the arguments, the
-arguments are the source.
+When the requested work is a description written directly in the arguments,
+the arguments are the source.
 
 ## 2. Choose where to start
 
@@ -111,9 +110,8 @@ When the user did not ask for a new worktree, start the requested work in the
 current working directory. Here the current agent carries out the requested
 work itself.
 
-Read the requested work at its source. Do not guess its content. When the
-requested work starts with `/` or `@`, call that command or skill first. Follow
-any instructions from the user.
+When the requested work starts with `/` or `@`, call that command or skill
+first. Follow any instructions from the user.
 
 Carry out the requested work in the current working directory. Report the
 result in the chat.

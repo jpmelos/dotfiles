@@ -9,7 +9,7 @@ OpenCode configuration.
 ## 1. Read the current configuration
 
 Read the new behavior from the conversation or from the source that the user
-names. Do not guess its content.
+names.
 
 Then read the current configuration in full:
 

@@ -20,7 +20,7 @@ stop. Ask the user which object to use.
 
 ## 1. Read the referenced object
 
-Read the full object with available tracker tools. Do not guess content.
+Read the full object with available tracker tools.
 
 - For an issue, read title, description, status, assignee, labels, project,
   milestone, parent, relations, links, and comments.

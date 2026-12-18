@@ -16,7 +16,8 @@
   memory.
 - *Never* use tools to ask questions. Instead, ask directly in the chat and
   expect a response in the user's turn.
-- When unsure about the codebase, ask for clarification rather than guessing.
+- Read facts at their source and do not guess content.
+- When you are unsure about the codebase, ask the user for clarification.
 - When planning (writing plans, specs, etc.), discuss the plan in the chat.
   *Never* write it to a file unless the user explicitly asks you to.
 - The project root is *always* the current working directory.
