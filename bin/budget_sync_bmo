@@ -25,10 +25,6 @@ set -euo pipefail
 
 LOGIN_URL="https://www1.bmo.com/banking/digital/"
 BROWSER_SESSION="budget-sync"
-# The User-Agent header that `agent-browser` sends.
-BROWSER_USER_AGENT="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
-AppleWebKit/537.36 (KHTML, like Gecko) \
-Chrome/158.0.0.0 Safari/537.36"
 PAGE_WAIT_SECONDS=5
 DOWNLOAD_WAIT_SECONDS=10
 HISTORY_DAYS=90
@@ -46,6 +42,7 @@ NUMBER_PATTERN='^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$'
 PROTOCOL=0
 FRESH_SESSION=0
 HEADED=0
+BROWSER_USER_AGENT=""
 STATE_DIR=""
 FROM_DATE=""
 DATE_STYLE=""
@@ -259,15 +256,35 @@ ab_succeeds() {
     agent-browser "$@" > /dev/null 2>&1
 }
 
+detect_browser_user_agent() {
+    local browser_args="$1"
+    ab_capture --args "$browser_args" open about:blank
+    ab_capture eval 'navigator.userAgent'
+    local user_agent="$CAPTURE_OUTPUT"
+    agent-browser close > /dev/null 2>&1 || true
+    sleep 1
+    user_agent=$(printf '%s' "$user_agent" \
+        | sed 's/^"//;s/"$//;s/HeadlessChrome\//Chrome\//')
+    if [ -z "$user_agent" ]; then
+        fail "cannot read the browser User-Agent"
+    fi
+    BROWSER_USER_AGENT="$user_agent"
+}
+
 open_login_page() {
     log "Opening the login page"
     # Close the browser that an earlier run left open, so that `open` launches
     # a new browser with the download path.
     agent-browser close > /dev/null 2>&1 || true
     sleep 1
+    local browser_args="--disable-blink-features=AutomationControlled"
+    if [ "$HEADED" = "0" ]; then
+        detect_browser_user_agent "$browser_args"
+        browser_args="${browser_args},--user-agent=${BROWSER_USER_AGENT}"
+    fi
     local -a open_options=(
         --download-path "$STATE_DIR"
-        --user-agent "$BROWSER_USER_AGENT"
+        --args "$browser_args"
     )
     if [ "$HEADED" = "1" ]; then
         open_options+=(--headed)
