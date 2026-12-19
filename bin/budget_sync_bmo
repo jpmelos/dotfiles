@@ -7,9 +7,10 @@ set -euo pipefail
 # in the state directory.
 #
 # Usage: budget_sync_bmo [--state-dir DIR] [--from-date YYYY-MM-DD]
-#                        [--protocol] [--fresh-session]
+#                        [--protocol] [--fresh-session] [--headed]
 #
 # `--fresh-session` starts a new browser session without the saved state file.
+# `--headed` opens a visible browser window.
 #
 # Without `--protocol`, progress lines go to standard output and the SMS code
 # prompt goes to standard error. With `--protocol`, every line has a prefix
@@ -44,6 +45,7 @@ NUMBER_PATTERN='^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$'
 
 PROTOCOL=0
 FRESH_SESSION=0
+HEADED=0
 STATE_DIR=""
 FROM_DATE=""
 DATE_STYLE=""
@@ -60,14 +62,14 @@ CONFIG_VALUE=""
 CONFIG_ERROR=""
 
 usage() {
-    cat >&2 <<'EOF'
+    cat >&2 << 'EOF'
 usage: budget_sync_bmo [--state-dir DIR] [--from-date YYYY-MM-DD]
-                       [--protocol] [--fresh-session]
+                       [--protocol] [--fresh-session] [--headed]
 EOF
 }
 
 log() {
-    if (( PROTOCOL )); then
+    if ((PROTOCOL)); then
         printf 'LOG %s\n' "$1"
     else
         printf '%s\n' "$1" >&2
@@ -75,7 +77,7 @@ log() {
 }
 
 say() {
-    if (( PROTOCOL )); then
+    if ((PROTOCOL)); then
         printf 'SAY %s\n' "$1"
     else
         printf '%s\n' "$1"
@@ -92,7 +94,7 @@ fail() {
 
 report_unexpected_error() {
     local status=$?
-    if (( FAIL_REPORTED == 0 )); then
+    if ((FAIL_REPORTED == 0)); then
         TAKE_SCREENSHOT=1
         FAIL_REPORTED=1
         printf 'budget_sync_bmo: command failed with exit status %s\n' \
@@ -104,11 +106,11 @@ cleanup() {
     local status=$?
     set +e
     trap - EXIT ERR TERM INT HUP
-    if (( BROWSER_OPENED )); then
-        if (( status != 0 && TAKE_SCREENSHOT )); then
+    if ((BROWSER_OPENED)); then
+        if ((status != 0 && TAKE_SCREENSHOT)); then
             if agent-browser screenshot --full --annotate \
-                "$screenshot_file" >/dev/null 2>&1; then
-                if (( PROTOCOL )); then
+                "$screenshot_file" > /dev/null 2>&1; then
+                if ((PROTOCOL)); then
                     printf 'SCREENSHOT %s\n' "$screenshot_file"
                 fi
                 log "Screenshot of the browser saved to ${screenshot_file}"
@@ -116,16 +118,16 @@ cleanup() {
                 log "Warning: failed to take a screenshot of the browser"
             fi
         fi
-        if (( SESSION_SAVED == 0 )); then
+        if ((SESSION_SAVED == 0)); then
             if agent-browser state save "$session_file" \
-                >/dev/null 2>&1; then
-                chmod 600 "$session_file" >/dev/null 2>&1 || true
+                > /dev/null 2>&1; then
+                chmod 600 "$session_file" > /dev/null 2>&1 || true
             else
                 log "Warning: browser session save failed"
             fi
         fi
     fi
-    agent-browser close >/dev/null 2>&1 || true
+    agent-browser close > /dev/null 2>&1 || true
     exit "$status"
 }
 
@@ -133,17 +135,17 @@ read_config_text() {
     local path="$1"
     CONFIG_VALUE=""
     CONFIG_ERROR=""
-    if ! command -v jc >/dev/null 2>&1; then
+    if ! command -v jc > /dev/null 2>&1; then
         CONFIG_ERROR="cannot run jc: command not found"
         return 1
     fi
-    if ! command -v jq >/dev/null 2>&1; then
+    if ! command -v jq > /dev/null 2>&1; then
         CONFIG_ERROR="cannot run jq: command not found"
         return 1
     fi
     local output status=0
     output=$(jc get "$path" 2>&1) || status=$?
-    if (( status != 0 )); then
+    if ((status != 0)); then
         local detail
         detail=$(printf '%s' "$output" | tr '\n' ' ' \
             | sed 's/[[:space:]]*$//')
@@ -154,7 +156,7 @@ read_config_text() {
         return 1
     fi
     local type
-    if ! type=$(printf '%s' "$output" | jq -r 'type' 2>/dev/null) \
+    if ! type=$(printf '%s' "$output" | jq -r 'type' 2> /dev/null) \
         || [ -z "$type" ]; then
         CONFIG_ERROR="jc returned invalid JSON for $path"
         return 1
@@ -171,7 +173,7 @@ read_config_text() {
             ;;
     esac
     local value
-    if ! value=$(printf '%s' "$output" | jq -r '.' 2>/dev/null) \
+    if ! value=$(printf '%s' "$output" | jq -r '.' 2> /dev/null) \
         || [ -z "$value" ]; then
         if [ -z "$value" ]; then
             CONFIG_ERROR="$path not found in ~/config.json"
@@ -194,15 +196,15 @@ show_failed_command() {
 }
 
 ab() {
-    if ! command -v agent-browser >/dev/null 2>&1; then
+    if ! command -v agent-browser > /dev/null 2>&1; then
         fail "cannot run agent-browser: command not found"
     fi
     local -a cmd=(agent-browser)
     local -a shown=(agent-browser)
     local has_hidden=0
-    while (( $# > 0 )); do
+    while (($# > 0)); do
         if [ "$1" = "--hidden" ]; then
-            if (( $# < 2 )); then
+            if (($# < 2)); then
                 fail "ab called with a missing hidden value"
             fi
             has_hidden=1
@@ -216,25 +218,25 @@ ab() {
         fi
     done
     local status=0
-    if (( has_hidden )); then
-        "${cmd[@]}" >/dev/null 2>&1 || status=$?
+    if ((has_hidden)); then
+        "${cmd[@]}" > /dev/null 2>&1 || status=$?
     else
         "${cmd[@]}" >&2 || status=$?
     fi
-    if (( status != 0 )); then
+    if ((status != 0)); then
         show_failed_command "$status" "${shown[@]}"
     fi
 }
 
 ab_capture() {
-    if ! command -v agent-browser >/dev/null 2>&1; then
+    if ! command -v agent-browser > /dev/null 2>&1; then
         fail "cannot run agent-browser: command not found"
     fi
     local -a cmd=(agent-browser)
     local -a shown=(agent-browser)
-    while (( $# > 0 )); do
+    while (($# > 0)); do
         if [ "$1" = "--hidden" ]; then
-            if (( $# < 2 )); then
+            if (($# < 2)); then
                 fail "ab_capture called with a missing hidden value"
             fi
             cmd+=("$2")
@@ -248,25 +250,28 @@ ab_capture() {
     done
     local status=0
     CAPTURE_OUTPUT=$("${cmd[@]}") || status=$?
-    if (( status != 0 )); then
+    if ((status != 0)); then
         show_failed_command "$status" "${shown[@]}"
     fi
 }
 
 ab_succeeds() {
-    agent-browser "$@" >/dev/null 2>&1
+    agent-browser "$@" > /dev/null 2>&1
 }
 
 open_login_page() {
     log "Opening the login page"
     # Close the browser that an earlier run left open, so that `open` launches
     # a new browser with the download path.
-    agent-browser close >/dev/null 2>&1 || true
+    agent-browser close > /dev/null 2>&1 || true
     sleep 1
     local -a open_options=(
         --download-path "$STATE_DIR"
         --user-agent "$BROWSER_USER_AGENT"
     )
+    if [ "$HEADED" = "1" ]; then
+        open_options+=(--headed)
+    fi
     if [ "$FRESH_SESSION" = "1" ]; then
         log "Starting a new browser session without the saved state"
     elif [ -f "$session_file" ]; then
@@ -293,7 +298,7 @@ accept_cookies() {
         message="${message} '${shown_output}', expected a number"
         fail "$message"
     fi
-    if (( number > 0 )); then
+    if ((number > 0)); then
         ab click "$COOKIE_BUTTON"
     fi
     sleep "$PAGE_WAIT_SECONDS"
@@ -311,7 +316,7 @@ log_in() {
 
 ask_code() {
     local code=""
-    if (( PROTOCOL )); then
+    if ((PROTOCOL)); then
         printf 'ASK_CODE %s\n' "$SMS_PROMPT"
         if ! IFS= read -r code; then
             fail "no verification code received"
@@ -436,11 +441,11 @@ save_statement() {
         !found && index($0, ",") > 0 { found = 1 }
         found && $0 ~ /[^[:space:]]/ { print }
     ' "$download_path" > "$statement_path" || status=$?
-    if (( status != 0 )); then
+    if ((status != 0)); then
         fail "cannot save the statement"
     fi
-    chmod 600 "$statement_path" 2>/dev/null || true
-    if ! rm -f "$download_path" 2>/dev/null; then
+    chmod 600 "$statement_path" 2> /dev/null || true
+    if ! rm -f "$download_path" 2> /dev/null; then
         fail "cannot save the statement"
     fi
 }
@@ -507,7 +512,7 @@ emit_balance() {
     if [ -z "$value" ]; then
         value="NONE"
     fi
-    if (( PROTOCOL )); then
+    if ((PROTOCOL)); then
         printf 'BALANCE %s %s\n' "$name" "$value"
     else
         printf '%s balance: %s\n' "$name" "$value"
@@ -515,10 +520,10 @@ emit_balance() {
 }
 
 detect_date_style() {
-    if date -d "2020-01-01" +%Y-%m-%d >/dev/null 2>&1; then
+    if date -d "2020-01-01" +%Y-%m-%d > /dev/null 2>&1; then
         DATE_STYLE="gnu"
     elif date -j -f "%Y-%m-%d" "2020-01-01" +%Y-%m-%d \
-        >/dev/null 2>&1; then
+        > /dev/null 2>&1; then
         DATE_STYLE="bsd"
     else
         fail "cannot use date: neither -d nor -j works"
@@ -536,9 +541,9 @@ history_cutoff_iso() {
 normalize_iso_date() {
     local value="$1"
     if [ "$DATE_STYLE" = "gnu" ]; then
-        date -d "$value" +%Y-%m-%d 2>/dev/null
+        date -d "$value" +%Y-%m-%d 2> /dev/null
     else
-        date -j -f "%Y-%m-%d" "$value" +%Y-%m-%d 2>/dev/null
+        date -j -f "%Y-%m-%d" "$value" +%Y-%m-%d 2> /dev/null
     fi
 }
 
@@ -550,17 +555,17 @@ form_date_before_start() {
     fi
 }
 
-while (( $# > 0 )); do
+while (($# > 0)); do
     case "$1" in
         --state-dir)
-            if (( $# < 2 )); then
+            if (($# < 2)); then
                 fail "--state-dir needs a value"
             fi
             STATE_DIR="$2"
             shift 2
             ;;
         --from-date)
-            if (( $# < 2 )); then
+            if (($# < 2)); then
                 fail "--from-date needs a value"
             fi
             FROM_DATE="$2"
@@ -572,6 +577,10 @@ while (( $# > 0 )); do
             ;;
         --fresh-session)
             FRESH_SESSION=1
+            shift
+            ;;
+        --headed)
+            HEADED=1
             shift
             ;;
         -h | --help)
@@ -606,7 +615,7 @@ if ! parsed_from=$(normalize_iso_date "$FROM_DATE") \
     fail "invalid --from-date: $FROM_DATE"
 fi
 
-if ! mkdir -p -m 700 "$STATE_DIR" 2>/dev/null; then
+if ! mkdir -p -m 700 "$STATE_DIR" 2> /dev/null; then
     fail "cannot prepare the state directory: $STATE_DIR"
 fi
 
