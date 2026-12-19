@@ -180,6 +180,7 @@
     staging area, create a commit, continue a rebase, reset history, or rewrite
     a commit. If the user says nothing, leave any changes you make uncommitted
     and unstaged.
+  - Never stash anything unless the user explicitly asks.
   - When the user asks you to create commits, pass `--no-gpg-sign --no-verify`
     to `git commit` every time. The flags stop the commit signature and the
     commit checks.
