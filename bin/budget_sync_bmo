@@ -43,6 +43,7 @@ PROTOCOL=0
 FRESH_SESSION=0
 HEADED=0
 BROWSER_USER_AGENT=""
+BROWSER_EXECUTABLE=""
 STATE_DIR=""
 FROM_DATE=""
 DATE_STYLE=""
@@ -256,9 +257,44 @@ ab_succeeds() {
     agent-browser "$@" > /dev/null 2>&1
 }
 
+find_browser_executable() {
+    BROWSER_EXECUTABLE=""
+    local configured="${AGENT_BROWSER_EXECUTABLE_PATH:-}"
+    if [ -n "$configured" ] && [ -x "$configured" ]; then
+        BROWSER_EXECUTABLE="$configured"
+        return
+    fi
+    local candidate
+    for candidate in \
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+        "$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+        "/Applications/Chromium.app/Contents/MacOS/Chromium" \
+        "$HOME/Applications/Chromium.app/Contents/MacOS/Chromium" \
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" \
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"; do
+        if [ -x "$candidate" ]; then
+            BROWSER_EXECUTABLE="$candidate"
+            return
+        fi
+    done
+    local name
+    for name in google-chrome google-chrome-stable \
+        chromium chromium-browser; do
+        if candidate=$(command -v "$name" 2> /dev/null) \
+            && [ -n "$candidate" ]; then
+            BROWSER_EXECUTABLE="$candidate"
+            return
+        fi
+    done
+}
+
 detect_browser_user_agent() {
     local browser_args="$1"
-    ab_capture --args "$browser_args" open about:blank
+    local -a probe_options=(--args "$browser_args")
+    if [ -n "$BROWSER_EXECUTABLE" ]; then
+        probe_options+=(--executable-path "$BROWSER_EXECUTABLE")
+    fi
+    ab_capture "${probe_options[@]}" open about:blank
     ab_capture eval 'navigator.userAgent'
     local user_agent="$CAPTURE_OUTPUT"
     agent-browser close > /dev/null 2>&1 || true
@@ -277,6 +313,7 @@ open_login_page() {
     # a new browser with the download path.
     agent-browser close > /dev/null 2>&1 || true
     sleep 1
+    find_browser_executable
     local browser_args="--disable-blink-features=AutomationControlled"
     if [ "$HEADED" = "0" ]; then
         detect_browser_user_agent "$browser_args"
@@ -286,6 +323,9 @@ open_login_page() {
         --download-path "$STATE_DIR"
         --args "$browser_args"
     )
+    if [ -n "$BROWSER_EXECUTABLE" ]; then
+        open_options+=(--executable-path "$BROWSER_EXECUTABLE")
+    fi
     if [ "$HEADED" = "1" ]; then
         open_options+=(--headed)
     fi
