@@ -9,8 +9,12 @@ units. Identify logical units, dependencies, and a chronological order. Each
 piece must hold one idea, build on prior pieces, and leave its result coherent.
 
 When the user asks to split the current uncommitted changes into commits,
-complete the steps below. Do not edit file content. Create only commits from
-work that already exists in the work tree.
+complete the steps below. Do not edit files in the work tree. Create commits
+from work that already exists in the work tree.
+
+You can build intermediate file versions only in the staging area. These
+versions can hold content that never existed in the work tree. Keep the work
+tree files untouched. The last commit must match the work tree exactly.
 
 If there is no uncommitted work, do nothing.
 
