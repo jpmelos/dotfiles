@@ -13,6 +13,7 @@
 # /        oc-gateway mcp-login <name>
 # /        oc-gateway mcp-refresh [<name>]
 # /        oc-gateway mcp-status [--profile <name>] [<name>]
+# /        oc-gateway mcp-tools [--output <file>]
 # /        oc-gateway logs [--oauth]
 # /        oc-gateway prune --days <number>
 # / Options:
@@ -20,14 +21,17 @@
 # /                     hosts every profile in `~/config.json`. The output
 # /                     is the client configuration of this profile.
 # /   --oauth           Print the log of the OAuth refresher on `logs`.
+# /   --output <file>   Write the MCP tool export to this file on
+# /                     `mcp-tools`. Defaults to `mcp-tools.json` in the
+# /                     current directory.
 # /   --days <number>   Keep request logs younger than this many days on
 # /                     `prune`. Use 0 to delete every request log.
 # /   --help, -h        Show this help
 # /
 # / The gateway reads `opencode` from `~/config.json` through `bin/jc`. The
-# / file holds the provider keys, the MCP tokens, and the OAuth client
-# / settings. The gateway keeps the real values in watched files. The agent
-# / gets one generated key for one profile.
+# / file holds the provider keys, the MCP tokens, the extra MCP headers,
+# / and the OAuth client settings. The gateway keeps the real values in
+# / watched files. The agent gets one generated key for one profile.
 # /
 # / State:
 # /   `~/.local/share/oc/gateway` holds the generated config, the secrets,
@@ -84,12 +88,20 @@
 # /            `mcp_protocol` selects the handshake: `server_discover`
 # /            or `initialize`. The command uses the token in the
 # /            gateway secret file, the saved OAuth token, or the token
-# /            from the configuration file. With `--profile`, it also
-# /            probes the gateway endpoint of each MCP with that
-# /            profile key. It prints one row for the upstream server
-# /            and one row for the gateway endpoint. The gateway does
-# /            not need to run for the upstream probe. The command
-# /            exits with 1 when a check is not connected.
+# /            from the configuration file, plus any `headers` of the
+# /            MCP. With `--profile`, it also probes the gateway endpoint
+# /            of each MCP with that profile key. It prints one row for
+# /            the upstream server and one row for the gateway endpoint.
+# /            The gateway does not need to run for the upstream probe.
+# /            The command exits with 1 when a check is not connected.
+# /   mcp-tools [--output <file>]
+# /            Export every tool of every MCP server to a JSON file. The
+# /            command queries each server with `tools/list` and writes
+# /            the full tool data and server response. Each tool carries
+# /            a `relayed_by_gateway` marker, the profiles that receive
+# /            it, and its gateway permission. The command uses the same
+# /            token, headers, and handshake as `mcp-status`. It prints
+# /            the file path and exits with 1 when a server fails.
 # /   prune    Delete old request logs, then compact the database. With
 # /            `--days 0`, delete every request log.
 # /   backup   Copy the SQLite database and the gateway files.
@@ -122,7 +134,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 AGENTGATEWAY_IMAGE_NAME = "oc-agentgateway"
@@ -159,6 +171,7 @@ CONTAINER_PIDS_LIMIT = "1024"
 CONTAINER_MEMORY_LIMIT = "512m"
 PROFILE_NAME_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
 MCP_NAME_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
+HTTP_HEADER_NAME_PATTERN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 OAUTH_WATCH_INTERVAL_SECONDS = 60
 OAUTH_REFRESH_MARGIN_SECONDS = 300
 OAUTH_DEFAULT_REDIRECT_URI = "http://localhost:19876/callback"
@@ -176,6 +189,9 @@ MCP_DISCOVERY_REJECTION_CODES = frozenset({-32601, -32602, -32002})
 MCP_PROBE_TIMEOUT_SECONDS = 10
 MCP_PROBE_DETAIL_LIMIT = 200
 MCP_PROBE_MAX_WORKERS = 8
+MCP_TOOLS_TIMEOUT_SECONDS = 30
+MCP_TOOLS_MAX_PAGES = 100
+MCP_TOOLS_DEFAULT_FILE = "mcp-tools.json"
 OAUTH_WATCH_LOCK_NAME = "mcp-watch.lock"
 OAUTH_LOCK_NAME = "oauth.lock"
 OAUTH_MANIFEST_NAME = "active.json"
@@ -217,6 +233,7 @@ def main():
         "mcp-login": command_mcp_login,
         "mcp-refresh": command_mcp_refresh,
         "mcp-status": command_mcp_status,
+        "mcp-tools": command_mcp_tools,
         "mcp-watch": command_mcp_watch,
         "prune": command_prune,
         "backup": command_backup,
@@ -1628,6 +1645,68 @@ def mcp_protocol(mcp, name):
     return value
 
 
+def mcp_auth_header(mcp_name, mcp):
+    header = (
+        optional_text(mcp.get("header"), f"opencode.mcps.{mcp_name}.header")
+        or "Authorization"
+    )
+    prefix = mcp.get("prefix")
+    if prefix is None:
+        prefix = "Bearer "
+    if not isinstance(prefix, str):
+        die(f"`opencode.mcps.{mcp_name}.prefix` must be a string")
+    return header, prefix
+
+
+def mcp_extra_headers(mcp_name, mcp, auth_header):
+    value = mcp.get("headers")
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        die(f"`opencode.mcps.{mcp_name}.headers` must be a JSON object")
+    extra_headers = {}
+    seen_names = set()
+    for name, header_value in value.items():
+        if not isinstance(name, str) or not HTTP_HEADER_NAME_PATTERN.fullmatch(
+            name
+        ):
+            die(
+                f"`opencode.mcps.{mcp_name}.headers` holds an invalid header "
+                f"name '{name}'"
+            )
+        if not header_value_is_valid(header_value):
+            die(
+                f"`opencode.mcps.{mcp_name}.headers.{name}` must be a string "
+                "with valid HTTP header value characters"
+            )
+        lowered_name = name.lower()
+        if lowered_name == auth_header.lower():
+            die(
+                f"`opencode.mcps.{mcp_name}.headers` must not set the "
+                f"authentication header '{auth_header}'"
+            )
+        if lowered_name in seen_names:
+            die(
+                f"`opencode.mcps.{mcp_name}.headers` names the header "
+                f"'{name}' more than once"
+            )
+        seen_names.add(lowered_name)
+        extra_headers[name] = header_value
+    return extra_headers
+
+
+def header_value_is_valid(value):
+    if not isinstance(value, str):
+        return False
+    for character in value:
+        code = ord(character)
+        if character == "\t":
+            continue
+        if code < 0x20 or code == 0x7F or code > 0xFF:
+            return False
+    return True
+
+
 def profile_provider_names(profile, name, default_provider):
     value = profile.get("providers")
     if value is None:
@@ -1669,35 +1748,31 @@ def add_catalog_entry(catalog, provider, model, rates, limits, tags=None):
 def build_mcp_target(mcp_name, profile, mcp, paths):
     url = require_text(mcp.get("url"), f"opencode.mcps.{mcp_name}.url")
     validate_mcp_url(url)
-    header = (
-        optional_text(mcp.get("header"), f"opencode.mcps.{mcp_name}.header")
-        or "Authorization"
-    )
-    prefix = mcp.get("prefix")
-    if prefix is None:
-        prefix = "Bearer "
-    if not isinstance(prefix, str):
-        die(f"`opencode.mcps.{mcp_name}.prefix` must be a string")
+    header, prefix = mcp_auth_header(mcp_name, mcp)
+    extra_headers = mcp_extra_headers(mcp_name, mcp, header)
+    policies = {
+        "backendAuth": {
+            "credentials": [
+                {
+                    "location": {
+                        "header": {
+                            "name": header,
+                            "prefix": prefix,
+                        }
+                    },
+                    "key": {"file": (f"/run/oc-secrets/mcps/{mcp_name}")},
+                }
+            ]
+        }
+    }
+    if extra_headers:
+        policies["requestHeaderModifier"] = {"set": extra_headers}
     name = target_name(mcp_name, profile)
     return {
         "name": name,
         "condition": f"apiKey.owner == {cel_text(profile)}",
         "mcp": {"host": url},
-        "policies": {
-            "backendAuth": {
-                "credentials": [
-                    {
-                        "location": {
-                            "header": {
-                                "name": header,
-                                "prefix": prefix,
-                            }
-                        },
-                        "key": {"file": (f"/run/oc-secrets/mcps/{mcp_name}")},
-                    }
-                ]
-            }
-        },
+        "policies": policies,
     }
 
 
@@ -2059,7 +2134,7 @@ def parse_www_authenticate_params(value):
     return params
 
 
-def oauth_challenge(mcp_url):
+def oauth_challenge(mcp_url, extra_headers=None):
     body = json.dumps(
         {
             "jsonrpc": "2.0",
@@ -2076,6 +2151,8 @@ def oauth_challenge(mcp_url):
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
     }
+    if extra_headers:
+        headers.update(extra_headers)
     try:
         status, _, response_headers = oauth_http(
             "POST",
@@ -2105,7 +2182,9 @@ def protected_resource_urls(mcp_url):
     return urls
 
 
-def discover_protected_resource(mcp_url, resource_metadata_url=None):
+def discover_protected_resource(
+    mcp_url, resource_metadata_url=None, extra_headers=None
+):
     candidates = []
     if resource_metadata_url:
         candidates.append(resource_metadata_url)
@@ -2119,11 +2198,14 @@ def discover_protected_resource(mcp_url, resource_metadata_url=None):
             continue
         if isinstance(body.get("authorization_servers"), list):
             return body
+    mcp_headers = {"Accept": "application/json, text/event-stream"}
+    if extra_headers:
+        mcp_headers.update(extra_headers)
     try:
         status, _, headers = oauth_http(
             "GET",
             mcp_url,
-            headers={"Accept": "application/json, text/event-stream"},
+            headers=mcp_headers,
         )
     except OAuthError as error:
         errors.append(str(error))
@@ -2459,8 +2541,14 @@ def oauth_add_offline_access(scope, metadata):
 def oauth_login(paths, mcp_name, mcp, oauth):
     mcp_url = require_text(mcp.get("url"), f"opencode.mcps.{mcp_name}.url")
     validate_mcp_url(mcp_url)
-    challenge_url, challenge_scope = oauth_challenge(mcp_url)
-    resource_metadata = discover_protected_resource(mcp_url, challenge_url)
+    auth_header, _ = mcp_auth_header(mcp_name, mcp)
+    extra_headers = mcp_extra_headers(mcp_name, mcp, auth_header)
+    challenge_url, challenge_scope = oauth_challenge(
+        mcp_url, extra_headers
+    )
+    resource_metadata = discover_protected_resource(
+        mcp_url, challenge_url, extra_headers
+    )
     servers = resource_metadata.get("authorization_servers")
     if (
         not isinstance(servers, list)
@@ -3101,6 +3189,7 @@ class McpProbe:
     token: str
     auth: str
     expires_at: datetime.datetime | None
+    extra_headers: dict = field(default_factory=dict)
     protocol: str | None = None
     side: str = "upstream"
 
@@ -3213,15 +3302,8 @@ def build_mcp_probe(paths, name, mcp, profiles):
     url = require_text(mcp.get("url"), f"opencode.mcps.{name}.url")
     validate_mcp_url(url)
     protocol = mcp_protocol(mcp, name)
-    header = (
-        optional_text(mcp.get("header"), f"opencode.mcps.{name}.header")
-        or "Authorization"
-    )
-    prefix = mcp.get("prefix")
-    if prefix is None:
-        prefix = "Bearer "
-    if not isinstance(prefix, str):
-        die(f"`opencode.mcps.{name}.prefix` must be a string")
+    header, prefix = mcp_auth_header(name, mcp)
+    extra_headers = mcp_extra_headers(name, mcp, header)
     oauth = mcp_oauth_config(name, mcp)
     if oauth is None:
         token = read_mcp_secret_token(paths, name)
@@ -3238,6 +3320,7 @@ def build_mcp_probe(paths, name, mcp, profiles):
             token=token,
             auth="static",
             expires_at=None,
+            extra_headers=extra_headers,
             protocol=protocol,
         )
     token, expires_at = read_oauth_probe_token(paths, name)
@@ -3259,6 +3342,7 @@ def build_mcp_probe(paths, name, mcp, profiles):
         token=token,
         auth="oauth",
         expires_at=expires_at,
+        extra_headers=extra_headers,
         protocol=protocol,
     )
 
@@ -3269,6 +3353,7 @@ def mcp_probe_headers(probe):
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
     }
+    headers.update(probe.extra_headers)
     headers[probe.header] = probe.prefix + probe.token
     return headers
 
@@ -3288,24 +3373,26 @@ def mcp_initialize_body():
     )
 
 
+def mcp_modern_meta():
+    return {
+        "io.modelcontextprotocol/protocolVersion": (
+            MCP_MODERN_PROTOCOL_VERSION
+        ),
+        "io.modelcontextprotocol/clientInfo": {
+            "name": "oc-gateway",
+            "version": "0",
+        },
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+
+
 def mcp_discover_body():
     return json.dumps(
         {
             "jsonrpc": "2.0",
             "id": 2,
             "method": "server/discover",
-            "params": {
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": (
-                        MCP_MODERN_PROTOCOL_VERSION
-                    ),
-                    "io.modelcontextprotocol/clientInfo": {
-                        "name": "oc-gateway",
-                        "version": "0",
-                    },
-                    "io.modelcontextprotocol/clientCapabilities": {},
-                }
-            },
+            "params": {"_meta": mcp_modern_meta()},
         }
     )
 
@@ -3560,10 +3647,8 @@ def mcp_discover_outcome(probe, status, text):
 
 
 def mcp_terminate_probe_session(probe, session_id):
-    headers = {
-        probe.header: probe.prefix + probe.token,
-        "mcp-session-id": session_id,
-    }
+    headers = mcp_probe_headers(probe)
+    headers["mcp-session-id"] = session_id
     try:
         request = urllib.request.Request(
             probe.url, method="DELETE", headers=headers
@@ -3817,6 +3902,344 @@ def command_mcp_status(arguments):
         f"{len(ordered) - connected} not connected"
     )
     return 0 if connected == len(ordered) else 1
+
+
+@dataclass
+class McpToolsResult:
+    name: str
+    profiles: list
+    auth: str
+    protocol: str
+    status: str
+    server: dict | None
+    tools: list
+    error: str | None
+
+
+def mcp_call_method(probe, headers, body, method, timeout):
+    try:
+        status, text, response_headers = mcp_probe_post(
+            probe.url, headers, body, timeout
+        )
+    except OAuthError as error:
+        raise OAuthError(f"{method}: {error}") from error
+    if status == 401:
+        raise OAuthError(
+            f"{method}: unauthorized; " + mcp_auth_detail(probe)
+        )
+    if status == 403:
+        raise OAuthError(f"{method}: forbidden; " + mcp_auth_detail(probe))
+    if not 200 <= status < 300:
+        outcome, http, detail = mcp_failure_outcome(probe, status, text)
+        raise OAuthError(
+            f"{method} failed: {outcome} (HTTP {http}): {detail}"
+        )
+    message = mcp_response_message(text)
+    if message is None:
+        raise OAuthError(
+            f"{method}: unexpected response: {mcp_snippet(text)}"
+        )
+    error = message.get("error")
+    if isinstance(error, dict):
+        raise OAuthError(f"{method}: {mcp_error_text(error)}")
+    result = message.get("result")
+    if not isinstance(result, dict):
+        raise OAuthError(f"{method}: response has no result object")
+    return result, response_headers
+
+
+def mcp_tools_list_headers(probe):
+    headers = mcp_probe_headers(probe)
+    headers["mcp-protocol-version"] = MCP_MODERN_PROTOCOL_VERSION
+    headers["mcp-method"] = "tools/list"
+    return headers
+
+
+def mcp_list_tools_pages(probe, headers, modern):
+    tools = []
+    cursor = None
+    seen_cursors = set()
+    request_id = 3
+    pages = 0
+    while True:
+        pages += 1
+        if pages > MCP_TOOLS_MAX_PAGES:
+            raise OAuthError("tools/list: too many pages")
+        params = {}
+        if modern:
+            params["_meta"] = mcp_modern_meta()
+        if cursor is not None:
+            params["cursor"] = cursor
+        body = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": "tools/list",
+                "params": params,
+            }
+        )
+        result, _ = mcp_call_method(
+            probe,
+            headers,
+            body,
+            "tools/list",
+            MCP_TOOLS_TIMEOUT_SECONDS,
+        )
+        page_tools = result.get("tools")
+        if not isinstance(page_tools, list):
+            raise OAuthError("tools/list: response has no tools list")
+        tools.extend(page_tools)
+        next_cursor = result.get("nextCursor")
+        if next_cursor is None or next_cursor == "":
+            break
+        if not isinstance(next_cursor, str):
+            raise OAuthError("tools/list: response has an invalid nextCursor")
+        if next_cursor in seen_cursors:
+            raise OAuthError("tools/list: response repeated a cursor")
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+        request_id += 1
+    return tools
+
+
+def mcp_list_tools_discover(probe):
+    server, _ = mcp_call_method(
+        probe,
+        mcp_discover_headers(probe),
+        mcp_discover_body(),
+        "server/discover",
+        MCP_TOOLS_TIMEOUT_SECONDS,
+    )
+    tools = mcp_list_tools_pages(
+        probe, mcp_tools_list_headers(probe), True
+    )
+    return server, tools
+
+
+def mcp_list_tools_initialize(probe):
+    server, response_headers = mcp_call_method(
+        probe,
+        mcp_probe_headers(probe),
+        mcp_initialize_body(),
+        "initialize",
+        MCP_TOOLS_TIMEOUT_SECONDS,
+    )
+    session_id = header_value(response_headers, "mcp-session-id")
+    protocol = server.get("protocolVersion")
+    if not isinstance(protocol, str) or not protocol:
+        protocol = MCP_PROTOCOL_VERSION
+    headers = mcp_probe_headers(probe)
+    headers["mcp-protocol-version"] = protocol
+    if session_id:
+        headers["mcp-session-id"] = session_id
+    try:
+        notification = json.dumps(
+            {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        )
+        try:
+            mcp_probe_post(
+                probe.url,
+                headers,
+                notification,
+                MCP_TOOLS_TIMEOUT_SECONDS,
+            )
+        except OAuthError:
+            pass
+        tools = mcp_list_tools_pages(probe, headers, False)
+    finally:
+        if session_id:
+            mcp_terminate_probe_session(probe, session_id)
+    return server, tools
+
+
+def list_mcp_tools(probe):
+    try:
+        if probe.protocol == MCP_PROTOCOL_INITIALIZE:
+            server, tools = mcp_list_tools_initialize(probe)
+        else:
+            server, tools = mcp_list_tools_discover(probe)
+    except OAuthError as error:
+        return McpToolsResult(
+            name=probe.name,
+            profiles=list(probe.profiles),
+            auth=probe.auth,
+            protocol=probe.protocol or DEFAULT_MCP_PROTOCOL,
+            status="error",
+            server=None,
+            tools=[],
+            error=str(error),
+        )
+    return McpToolsResult(
+        name=probe.name,
+        profiles=list(probe.profiles),
+        auth=probe.auth,
+        protocol=probe.protocol or DEFAULT_MCP_PROTOCOL,
+        status="ok",
+        server=server,
+        tools=tools,
+        error=None,
+    )
+
+
+def mcp_tool_pattern_matches(pattern, tool_name):
+    if pattern.endswith("*"):
+        return tool_name.startswith(pattern[:-1])
+    return tool_name == pattern
+
+
+def mcp_tool_relay_fields(tool, profiles_using, asking_tools, all_tools):
+    if isinstance(tool, dict):
+        record = dict(tool)
+        name = tool.get("name")
+    else:
+        record = {"value": tool}
+        name = None
+    relayed = False
+    permission = None
+    relay_profiles = []
+    if (
+        isinstance(name, str)
+        and name
+        and profiles_using
+        and any(
+            mcp_tool_pattern_matches(pattern, name)
+            for pattern in all_tools
+        )
+    ):
+        relayed = True
+        permission = "ask" if name in asking_tools else "allow"
+        relay_profiles = list(profiles_using)
+    record["relayed_by_gateway"] = relayed
+    record["gateway_profiles"] = relay_profiles
+    record["gateway_permission"] = permission
+    return record
+
+
+def parse_mcp_tools_args(arguments):
+    output = MCP_TOOLS_DEFAULT_FILE
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "--output":
+            index += 1
+            if index >= len(arguments) or not arguments[index]:
+                die("--output requires a file path")
+            output = arguments[index]
+            index += 1
+            continue
+        if argument.startswith("--output="):
+            output = argument.split("=", 1)[1]
+            if not output:
+                die("--output requires a file path")
+            index += 1
+            continue
+        die(f"Unknown argument '{argument}'")
+    return output
+
+
+def write_mcp_tools_file(output_path, content):
+    path = os.path.abspath(output_path)
+    directory = os.path.dirname(path)
+    try:
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=".oc-mcp-tools-", dir=directory
+        )
+    except OSError as error:
+        die(f"cannot write {path}: {error}")
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(temporary, path)
+    except OSError as error:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        die(f"cannot write {path}: {error}")
+    return path
+
+
+def command_mcp_tools(arguments):
+    output_path = parse_mcp_tools_args(arguments)
+    paths = Paths()
+    opencode = load_opencode(paths)
+    mcps = optional_object(opencode.get("mcps"), "opencode.mcps")
+    usage = mcp_profile_usage(opencode)
+    protocols = {}
+    policies = {}
+    for name in sorted(mcps):
+        mcp = require_object(mcps[name], f"opencode.mcps.{name}")
+        protocols[name] = mcp_protocol(mcp, name)
+        profiles_using = usage.get(name, [])
+        if profiles_using:
+            _, asking_tools, all_tools = mcp_tool_policy(name, mcp)
+            policies[name] = (asking_tools, all_tools)
+        else:
+            policies[name] = ([], [])
+    probes = []
+    results = {}
+    for name in sorted(mcps):
+        mcp = require_object(mcps[name], f"opencode.mcps.{name}")
+        probe = build_mcp_probe(paths, name, mcp, usage.get(name, []))
+        if isinstance(probe, McpProbeResult):
+            results[name] = McpToolsResult(
+                name=name,
+                profiles=list(usage.get(name, [])),
+                auth=probe.auth,
+                protocol=protocols[name],
+                status="error",
+                server=None,
+                tools=[],
+                error=probe.detail,
+            )
+        else:
+            probes.append(probe)
+    if probes:
+        workers = min(MCP_PROBE_MAX_WORKERS, len(probes))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            for result in executor.map(list_mcp_tools, probes):
+                results[result.name] = result
+    exported = {}
+    for name in sorted(mcps):
+        result = results[name]
+        asking_tools, all_tools = policies[name]
+        tools = [
+            mcp_tool_relay_fields(
+                tool, result.profiles, asking_tools, all_tools
+            )
+            for tool in result.tools
+        ]
+        exported[name] = {
+            "auth": result.auth,
+            "error": result.error,
+            "profiles": result.profiles,
+            "protocol": result.protocol,
+            "server": result.server,
+            "status": result.status,
+            "tools": tools,
+        }
+        if result.status != "ok":
+            log(
+                f"Warning: cannot list tools of MCP '{name}': "
+                f"{result.error}"
+            )
+    payload = {
+        "generated_at": datetime.datetime.now(
+            datetime.timezone.utc
+        ).isoformat(),
+        "mcps": exported,
+    }
+    content = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    path = write_mcp_tools_file(output_path, content)
+    print(path)
+    total = sum(len(entry["tools"]) for entry in exported.values())
+    failed = sum(
+        1 for entry in exported.values() if entry["status"] != "ok"
+    )
+    log(
+        f"Exported {total} tools from {len(exported)} MCP servers: "
+        f"{len(exported) - failed} ok, {failed} failed"
+    )
+    return 1 if failed else 0
 
 
 def ensure_private_dir(path):

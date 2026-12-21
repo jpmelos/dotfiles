@@ -177,6 +177,9 @@
 # /           "header": "Authorization",
 # /           "prefix": "Bearer ",
 # /           "token": "op://Vault/GitHub/token",
+# /           "headers": {
+# /             "X-MCP-Toolsets": "default,actions"
+# /           },
 # /           "tools": ["get_file_contents"]
 # /         }
 # /       },
@@ -228,10 +231,15 @@
 # /   launcher uses the catalog default, or the first usable variant.
 # /
 # /   `opencode.mcps.<name>` names a remote MCP server. `url` is the
-# /   real URL. `header` is the exact header name, and `prefix` is the
-# /   exact value prefix, such as `Bearer ` or `Sentry-Bearer `. Use an
-# /   empty prefix for a bare value. `token` is a whole `op://`
-# /   reference. An entry with no `token` uses OAuth. `mcp_protocol`
+# /   real URL. `header` is the exact authentication header name, and
+# /   `prefix` is the exact value prefix, such as `Bearer ` or
+# /   `Sentry-Bearer `. Use an empty prefix for a bare value. `token` is
+# /   a whole `op://` reference. An entry with no `token` uses OAuth.
+# /   `headers` is an object of extra request headers for the MCP
+# /   server, with header names as keys and static string values. For
+# /   example, `{"X-MCP-Toolsets": "default,actions"}`. It must not
+# /   name the authentication header. The gateway sends the headers to
+# /   the upstream server and the gateway probes use them. `mcp_protocol`
 # /   selects the handshake with the upstream server: `initialize` or
 # /   `server_discover`. It defaults to `server_discover`. Use
 # /   `initialize` for a server that rejects the modern probe. OpenCode
@@ -280,7 +288,8 @@
 # /   only its SHA-256 hash to the gateway config. It also starts or
 # /   reuses one OAuth refresher container when any MCP uses OAuth. Manage
 # /   both with `bin/oc-gateway`. See its help for `status`, `logs`,
-# /   `logs --oauth`, `mcp-status`, `reload`, `prune`, and `backup`.
+# /   `logs --oauth`, `mcp-status`, `mcp-tools`, `reload`, `prune`, and
+# /   `backup`.
 # /
 # /   The provider blocks and the MCP blocks reach the container as JSON
 # /   text in `OPENCODE_CONFIG_CONTENT`. They name
