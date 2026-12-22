@@ -157,6 +157,11 @@ by it, still report it, but tag it as such. Add "[Pre-existent]" after the item
 number and before the em-dash. Both tags can apply to the same item. Do not use
 this tag in a review of files.
 
+For code reviews and uncommitted-change reviews, the "[Pre-existent]" tag is
+for things and problems that existed before the uncommitted changes existed. If
+a problem exists because of the uncommitted changes, it is not pre-existent,
+even if it existed before the review was requested.
+
 ### PR title and description
 
 Except in a review of files, provide your own version of a PR title and a PR
