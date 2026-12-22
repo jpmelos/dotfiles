@@ -12,8 +12,9 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 #/ `jpenv-worktree-include`, one path per line.
 #/
 #/ Subcommands:
-#/   new [--base <ref>] <branch>
-#/                       Create a worktree for the branch.
+#/   new [--base <ref>] [<branch>]
+#/                       Create a worktree for the branch. When the branch name
+#/                       is omitted, use the branch of the current worktree.
 #/                       A branch that exists only on `origin` is tracked,
 #/                       and the command stops when `origin` cannot be
 #/                       checked.

@@ -22,7 +22,8 @@ fail_unknown_subcommand() {
 }
 
 # Parse the arguments of `new` into `branch_name`, `base`, and `base_is_set`.
-# Stop the script when an argument is invalid.
+# When no branch name is given, use the branch of the current worktree. Stop
+# the script when an argument is invalid.
 parse_new_args() {
     branch_name=""
     base=""
@@ -56,11 +57,34 @@ parse_new_args() {
     done
 
     if [ -z "$branch_name" ]; then
+        branch_name="$(current_worktree_branch)" || branch_name=""
+    fi
+
+    if [ -z "$branch_name" ]; then
         echo "Error: 'new' needs a branch name." >&2
         echo >&2
         print_usage
         exit 1
     fi
+}
+
+# Print the branch checked out by the current worktree. Print nothing when the
+# current folder is not inside a worktree, or when its HEAD is detached.
+current_worktree_branch() {
+    local top_level
+    top_level="$(git rev-parse --show-toplevel 2> /dev/null)" || return 1
+    local worktree_git_dir
+    worktree_git_dir="$(git -C "$top_level" rev-parse \
+        --path-format=absolute --git-dir 2> /dev/null)" || return 1
+    if [ "$worktree_git_dir" = "$git_common_dir" ]; then
+        return 1
+    fi
+    local branch_name
+    branch_name="$(git -C "$top_level" branch --show-current 2> /dev/null)"
+    if [ -z "$branch_name" ]; then
+        return 1
+    fi
+    printf '%s\n' "$branch_name"
 }
 
 # Branch names can contain characters such as `/`. Derive a flat directory
