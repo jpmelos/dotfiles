@@ -147,20 +147,10 @@ __git_push_stack() {
         fi
     done
     local index
-    local local_sha
-    local remote_sha
     for ((index = ${#stack[@]} - 1; index >= 0; index--)); do
         branch="${stack[$index]}"
-        # Skip branches that match the remote.
-        local_sha="$(git rev-parse "$branch")" || return 1
-        remote_sha="$(git rev-parse --verify --quiet \
-            "refs/remotes/origin/$branch" 2>/dev/null || true)"
-        if [ -n "$remote_sha" ] && [ "$local_sha" = "$remote_sha" ]; then
-            echo "Skipping $branch (unchanged)..."
-            continue
-        fi
         echo "Pushing $branch..."
-        git push --force-with-lease --set-upstream \
+        git push --force --set-upstream \
             origin "$branch" || return 1
     done
 }
@@ -181,7 +171,7 @@ __git_push_new_stack() {
             "since '$main_branch'." >&2
         return 1
     fi
-    git fetch origin --prune || return 1
+    git fetch --force --prune origin || return 1
     # Push candidates are local branches that hold commits since
     # the main branch and are in the history of the current branch.
     # This keeps unrelated branches out of the push.
@@ -262,21 +252,6 @@ __git_push_new_stack() {
             return 1
         fi
     done
-    # No branch to push must already exist on the remote. Pushing
-    # over an existing remote branch is never intended here.
-    local -a existing=()
-    for branch in "${stack[@]}"; do
-        if git rev-parse --verify --quiet \
-            "refs/remotes/origin/$branch" >/dev/null; then
-            existing+=("$branch")
-        fi
-    done
-    if [ "${#existing[@]}" -gt 0 ]; then
-        echo "Error: remote branches already exist:" \
-            "${existing[*]}." >&2
-        echo "Error: push those branches normally instead." >&2
-        return 1
-    fi
     echo "No stack found for '$tip_branch'."
     echo "Branches to push (bottom first):"
     for branch in "${stack[@]}"; do
@@ -291,7 +266,7 @@ __git_push_new_stack() {
     fi
     for branch in "${stack[@]}"; do
         echo "Pushing $branch..."
-        git push --set-upstream origin "$branch" || return 1
+        git push --force --set-upstream origin "$branch" || return 1
     done
 }
 
@@ -396,7 +371,7 @@ __git_pull_stack() {
             return 1
         fi
     done
-    git fetch origin --prune || return 1
+    git fetch --force --prune origin || return 1
     local branch
     for branch in "${stack[@]}"; do
         if ! git rev-parse --verify --quiet \
@@ -436,28 +411,16 @@ __git_pull_stack() {
             echo "Skipping $branch (unchanged)..."
             continue
         fi
-        if git merge-base --is-ancestor \
-            "$remote_sha" "$local_sha"; then
-            echo "Skipping $branch (local ahead)..."
-            continue
+        if git merge-base --is-ancestor "$local_sha" "$remote_sha"; then
+            echo "Updating $branch..."
+        else
+            echo "Overriding $branch..."
         fi
-        if ! git merge-base --is-ancestor \
-            "$local_sha" "$remote_sha"; then
-            echo "Overriding $branch (diverged)..."
-            if [ "$branch" = "$tip_branch" ]; then
-                git reset --hard "origin/$branch" || return 1
-            else
-                git update-ref "refs/heads/$branch" \
-                    "$remote_sha" || return 1
-            fi
-            continue
-        fi
-        echo "Updating $branch..."
         if [ "$branch" = "$tip_branch" ]; then
-            git merge --ff-only "origin/$branch" || return 1
+            git reset --hard "origin/$branch" || return 1
         else
             git update-ref "refs/heads/$branch" \
-                "$remote_sha" "$local_sha" || return 1
+                "$remote_sha" || return 1
         fi
     done
 }
