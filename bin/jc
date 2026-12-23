@@ -9,7 +9,7 @@
 # / Manage `~/config.json`, the local configuration, and its copy in the
 # / "Local Configuration" note of the "Configuration" vault in 1Password.
 # /
-# / Usage: jc <fetch|save>
+# / Usage: jc <fetch|save|unlock>
 # /        jc get <path>
 # /        jc raw
 # / Subcommands:
@@ -19,6 +19,9 @@
 # /   save        Copy `~/config.json` to the note. When the note is
 # /               different, show the diff and ask before the update. The
 # /               file must exist.
+# /   unlock      Authorize 1Password CLI for the current terminal, so later
+# /               `op read` calls in the same terminal do not prompt until the
+# /               authorization expires. Prints nothing.
 # /   get <path>  Print the value at `path` in `~/config.json`. See `Values`.
 # /   raw         Print `~/config.json` as it is, without resolving any
 # /               `op://` refs.
@@ -57,8 +60,8 @@
 # /      treats the file as optional can tell this case apart from an error.
 # /
 # / Requirements:
-# /   `fetch` and `save` need the 1Password CLI, `op`, with an active
-# /   session, and `diff`. `get` needs `op` only when the result holds
+# /   `fetch`, `save`, and `unlock` need the 1Password CLI, `op`, with an
+# /   active session, and `diff`. `get` needs `op` only when the result holds
 # /   an `op://` ref. `raw` needs no `op`.
 
 import errno
@@ -84,8 +87,8 @@ CONFIG_DISPLAY_PATH = "~/config.json"
 CONFIG_MODE = 0o600
 # The exit status of `get` when the configuration file does not exist.
 MISSING_CONFIG_STATUS = 2
-# How long `get` waits for one `op read` call, in seconds. The wait covers
-# a fingerprint approval.
+# How long `get` and `unlock` wait for one `op` call, in seconds. The wait
+# covers a fingerprint approval.
 OP_READ_TIMEOUT = 120
 # The 1Password account that every `op` call uses.
 OP_ACCOUNT = "my.1password.com"
@@ -111,6 +114,10 @@ def main():
         return fetch_config()
     if subcommand == "save":
         return save_config()
+    if subcommand == "unlock":
+        if len(arguments) != 1:
+            die("`unlock` takes no arguments.")
+        return unlock_account()
     if subcommand == "get":
         if len(arguments) != 2:
             die("`get` takes one path, such as `jc get opencode.profiles`.")
@@ -227,6 +234,32 @@ def op_env():
     env = dict(os.environ)
     env["OP_ACCOUNT"] = OP_ACCOUNT
     return env
+
+
+def unlock_account():
+    # Runs a command that authorizes the account for the terminal and discards
+    # the result. The authorization lasts ten minutes and refreshes with each
+    # later use, so the next `op read` needs no prompt.
+    try:
+        result = subprocess.run(
+            ["op", "vault", "list"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+            timeout=OP_READ_TIMEOUT,
+            env=op_env(),
+        )
+    except FileNotFoundError:
+        die("cannot run `op`. Install the 1Password CLI")
+    except OSError as error:
+        die(f"cannot run `op`: {error}")
+    except subprocess.TimeoutExpired:
+        die("`op` timed out while authorizing 1Password")
+    if result.returncode != 0:
+        detail = (result.stderr or "").strip() or "no error message from op"
+        die(f"cannot authorize 1Password: {detail}")
+    return 0
 
 
 def read_note():

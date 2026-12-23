@@ -707,49 +707,55 @@ def main():
         default_profile,
         options.profile_detected,
     )
-    hidden_dirs = resolve_hidden_dirs(
-        paths, launch, profile, default_profile, user_profiles
-    )
-    read_only_bin_dirs = resolve_read_only_bin_dirs(
-        paths, launch.workdir, hidden_dirs
-    )
-
-    # The options are checked before the Docker probe, so a typo in one of
-    # them fails without a round trip to the daemon.
-    check_docker_is_running()
-
-    container_name = generate_container_name()
-    remove_stale_container_tmps()
-    container_tmp_dir = create_container_tmp_dir(container_name)
-    profile_paths = resolve_profile_paths(
-        paths.home, username, profile, container_tmp_dir
-    )
-    extra_volumes = resolve_extra_volumes(
-        options.add_volumes,
-        paths,
-        profile_paths,
-        launch.project_root,
-        hidden_dirs,
-        read_only_bin_dirs,
-    )
-
-    log(f"Profile: {profile}")
-    if launch.project_name is not None:
-        log(f"Project: {launch.project_name}")
-    log(f"Working directory: {launch.workdir}")
-    for hidden_dir in hidden_dirs:
-        log(f"Hidden directory: {hidden_dir.path}")
-
-    container_script = None
-    if launch.project_root is not None:
-        container_script = read_container_script(
-            launch.project_root, paths, hidden_dirs
+    op_unlock = start_op_unlock(paths)
+    try:
+        hidden_dirs = resolve_hidden_dirs(
+            paths, launch, profile, default_profile, user_profiles
+        )
+        read_only_bin_dirs = resolve_read_only_bin_dirs(
+            paths, launch.workdir, hidden_dirs
         )
 
-    profile_config = find_profile_config(user_profiles, profile)
-    if profile_config is None:
-        profile_config = {}
-    gateway_plan, gateway_token = ensure_gateway(paths, profile)
+        # The options are checked before the Docker probe, so a typo in one of
+        # them fails without a round trip to the daemon.
+        check_docker_is_running()
+
+        container_name = generate_container_name()
+        remove_stale_container_tmps()
+        container_tmp_dir = create_container_tmp_dir(container_name)
+        profile_paths = resolve_profile_paths(
+            paths.home, username, profile, container_tmp_dir
+        )
+        extra_volumes = resolve_extra_volumes(
+            options.add_volumes,
+            paths,
+            profile_paths,
+            launch.project_root,
+            hidden_dirs,
+            read_only_bin_dirs,
+        )
+
+        log(f"Profile: {profile}")
+        if launch.project_name is not None:
+            log(f"Project: {launch.project_name}")
+        log(f"Working directory: {launch.workdir}")
+        for hidden_dir in hidden_dirs:
+            log(f"Hidden directory: {hidden_dir.path}")
+
+        container_script = None
+        if launch.project_root is not None:
+            container_script = read_container_script(
+                launch.project_root, paths, hidden_dirs
+            )
+
+        profile_config = find_profile_config(user_profiles, profile)
+        if profile_config is None:
+            profile_config = {}
+        wait_for_op_unlock(op_unlock)
+        op_unlock = None
+        gateway_plan, gateway_token = ensure_gateway(paths, profile)
+    finally:
+        stop_op_unlock(op_unlock)
     env_values = resolve_profile_text_map(
         profile_config, profile, "env_values"
     )
@@ -1584,6 +1590,44 @@ def find_profile_config(user_profiles, profile):
             "a JSON object"
         )
     return profile_config
+
+
+def start_op_unlock(paths):
+    # Starts the 1Password unlock helper in the background, so its fingerprint
+    # prompt appears while the launcher does its local work. The helper shares
+    # the terminal of the launcher, which is the scope of the 1Password
+    # authorization. A failure to start does nothing, because the real read
+    # reports the error.
+    script = os.path.join(paths.dotfiles_dir, "bin", "jc")
+    try:
+        return subprocess.Popen(
+            [script, "unlock"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+
+
+def wait_for_op_unlock(process):
+    # Waits for the background unlock to finish, so the later reads find the
+    # authorization and ask no second fingerprint.
+    if process is None:
+        return
+    process.wait()
+
+
+def stop_op_unlock(process):
+    # Ends an unlock that the launcher no longer needs, such as one that waits
+    # for a prompt when the launch fails early.
+    if process is None or process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
 
 
 def ensure_gateway(paths, profile):
