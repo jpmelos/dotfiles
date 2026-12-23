@@ -202,10 +202,15 @@ For example: `0 Critical Issues. There are no critical findings.`
 Every item must follow this format:
 
 1. Write the class tag and the item number, any tags if they exist for this
-   item, then an em-dash, then the exact location on the same line. For
-   example:
-   `S3 [Pre-existent] — packages/app/src/home/sessions/controller.tsx:231-233`
-2. Write one blank line, then the description.
+   item, then an em-dash, then the exact location on the same line. Each of
+   these lines must be marked as a header, so they are highlighted in the chat
+   interface. Examples (without the header markings):
+   - `W2 [Pre-existent] — src/main.rs:231-233`
+   - `S1 [Scheduled: https://www.github.com/orgname/repo/issues/123] — src/main.rs:123-234`
+   - `S2 — PR description`
+2. Write one blank line, then the description. Each item must be enclosed in
+   Markdown markings with four backticks, so that enclosed fenced code with
+   three backticks works as expected
 
 Name the file path and the line or line range where the comment belongs. For
 example, use `src/main.rs:45` or `src/lib.rs:23-56`. If the problem is not in
