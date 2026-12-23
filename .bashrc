@@ -193,6 +193,9 @@ __git_complete gcmn git_commit
 __git_complete gcamn git_commit
 __git_complete gcw git_commit
 
+alias gcl='g cl'
+__git_complete gcl git_clean
+
 alias gd='g d'
 alias gdf='g df'
 alias gdc='g dc'

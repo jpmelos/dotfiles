@@ -138,6 +138,9 @@
     camn = commit -a --amend -n
     cw = commit --no-gpg-sign -a -n -m "WIP"
 
+    # cl = clean
+    cl = clean -fd
+
     # d = diff
     d = diff
     df = diff --stat
