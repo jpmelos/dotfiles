@@ -82,6 +82,10 @@
   https://github.com/org/repo/pull/123, ...".
 - Describe in the title what the change does or what the issue requests.
 - Keep each body very concise and to the point.
+- Do not include phrases that state an absence of change, impact, or work. For
+  example, omit `Users see no change.` and
+  `The change needs no migration and no rollout steps.` This list of examples
+  is not exhaustive.
 - Make each body complete in isolation from parent items and related items.
 - Write each body for a human reader in very plain and direct terms.
 - Write prose as regular English with standard capitalization only.
