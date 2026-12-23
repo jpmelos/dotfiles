@@ -92,6 +92,8 @@ Check prior decisions at the start.
 - Include files with dates near today.
 - Read each selected file.
 - Apply prior decisions in the current review.
+- Do not mention an issue again after the user replies with `ack`, unless new
+  information appears that can change a prior decision.
 - If you have confidence that a prior decision is wrong, push back against it.
 - When a different choice helps the project, push back.
 - Do not keep a bad decision because a prior review made it.
@@ -100,6 +102,9 @@ Save decisions at the end.
 
 - Record explicit user choices such as fix, ignore, or document in the PR
   description.
+- Record each `ack` reply for an issue in the Issues section or the Unrelated
+  issues section. State that the user is aware of the issue and that the issue
+  does not need another mention.
 - Record facts about the code, the intent, and the scope that affect future
   reviews.
 
@@ -110,9 +115,8 @@ Present the review in this exact order:
 1. Overview
 2. PR title and description
 3. Inherited decisions
-4. Critical issues
-5. Warnings
-6. Suggestions
+4. Issues
+5. Unrelated issues
 
 Omit PR title and description in a review of files. Include all other sections
 in every review.
@@ -131,6 +135,11 @@ documents, and any other artifacts attached to it. Use them to understand the
 larger context in which the work happens, and review against that context. Look
 for the tracker reference in the branch name, the commit messages, and the PR
 title and description.
+
+Determine the main objective of the implementation work. An issue in the
+project issue tracker defines the main objective. Read that issue when one
+exists. If no issue defines it, deduce the main objective from the work you can
+currently see.
 
 Review checklist:
 
@@ -175,29 +184,63 @@ Report inherited decisions in the review.
 - State the source file name for each inherited decision.
 - If the old decision still applies, state why it still applies.
 - If the old decision is wrong, state why and do not follow it.
+- List each issue that the user acknowledged with `ack` in either the Issues
+  section or the Unrelated issues section. State that the user is aware of the
+  issue and that it does not need another mention, unless new information
+  appears that can change a prior decision.
 
-### Critical issues, Warnings, Suggestions
+### Issues and Unrelated issues
 
 Present all findings as review requests. Output comments for the change author.
 Do not post comments to a forge. Emit each comment as raw Markdown ready to
 copy. The user will paste each comment to the right location in the PR.
 
-Always include all three priority groups:
+Present an Issues section first, then an Unrelated issues section immediately
+after it. Each section holds the same three priority groups:
 
 - Critical issues (must fix).
 - Warnings (fix when possible).
 - Suggestions (improvements to consider).
 
-Number the items C1..Cn, W1..Wn, and S1..Sn. Start each group with a heading
-that holds only the item count and the class name. Use the singular for one
-item and the plural for more than one. For example:
+The Issues section holds only findings that relate directly to the main
+objective of the implementation work. For every issue in the Issues section,
+explain how the issue gets directly in the way of the main objective. A finding
+relates directly to the main objective when it concerns the main objective or
+when it blocks progress toward it. For example, a pre-existing race,
+performance problem, security problem, authentication problem, or
+access-enforcement problem belongs in the Issues section only when it relates
+directly to the main objective. Outdated documentation belongs in the Issues
+section only when it covers the main objective or its implementation.
+
+The Unrelated issues section holds all other findings. Put all unrelated
+findings in the Unrelated issues section instead of omitting them. Do not put a
+finding in the Issues section when the finding does not relate directly to the
+main objective.
+
+Always include all three priority groups in both sections:
+
+- In the Issues section, number the items C1..Cn, W1..Wn, and S1..Sn.
+- In the Unrelated issues section, number the items UC1..UCn, UW1..UWn, and
+  US1..USn.
+
+Start each group with a heading that holds only the item count and the class
+name. Use the singular for one item and the plural for more than one. For
+example:
 
 - `1 Critical Issue`
 - `2 Warnings`
 - `4 Suggestions`
+- `1 Unrelated Critical Issue`
+- `2 Unrelated Warnings`
+- `4 Unrelated Suggestions`
 
 If a group has no findings, use `0` in the heading and state that explicitly.
-For example: `0 Critical Issues. There are no critical findings.`
+For example: `0 Critical Issues. There are no critical findings.` For an
+unrelated group, use the same form, for example:
+`0 Unrelated Critical Issues. There are no unrelated critical findings.`
+
+The same tags apply in both sections. A finding that an existing issue in the
+tracker covers gets the `[Scheduled: <reference>]` tag.
 
 Every item must follow this format:
 
@@ -208,6 +251,9 @@ Every item must follow this format:
    - `W2 [Pre-existent] — src/main.rs:231-233`
    - `S1 [Scheduled: https://www.github.com/orgname/repo/issues/123] — src/main.rs:123-234`
    - `S2 — PR description`
+   - `UC1 [Pre-existent] — src/main.rs:231-233`
+   - `UW2 [Scheduled: https://www.github.com/orgname/repo/issues/123] — src/main.rs:123-234`
+   - `US1 — PR description`
 2. Write one blank line, then the description. Each item must be enclosed in
    Markdown markings with four backticks, so that enclosed fenced code with
    three backticks works as expected
