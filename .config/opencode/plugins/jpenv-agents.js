@@ -1,26 +1,22 @@
-// Load the files that `jpenv-agents.json` names into session instructions.
+// Load the files that `jpenv-agents.json` names into the session system context.
 //
-// The file contents go into keyed session instruction entries, so the
-// model sees them as context. A summary entry carries the file count.
-// The chat gets a short report of the count, and model request hooks
-// keep that report out of the model context. Each prompt expands the
-// `all` and `root` lists from the project root. A file tool expands the
-// `all` list from the directory of that file and every parent up to the
-// project root. Session instruction entries survive compaction and
-// reverts.
+// The file contents go into a system context part on each model request, so
+// the chat gets no instruction update notice. A short chat report shows the
+// file count, and model request hooks hide that report from the model. Each
+// prompt expands the `all` and `root` lists from the project root. A file
+// tool expands the `all` list from the directory of that file and every
+// parent up to the project root.
 
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
 const CONFIG_NAME = "jpenv-agents.json";
-const SUMMARY_KEY = "jpenv-agents";
-const FILE_KEY_PREFIX = "jpenv-agents.";
+const LEGACY_SUMMARY_KEY = "jpenv-agents";
+const LEGACY_FILE_KEY_PREFIX = "jpenv-agents.";
 const FILE_HEADER_PREFIX = "File: ";
 const REPORT_METADATA_KEY = "jpenv-agents.report";
-const MAX_ENTRY_BYTES = 256 * 1024;
-const textEncoder = new TextEncoder();
 
-// Return the context count header for one file list.
+// Return the context header for one file count.
 function summaryValue(count) {
   const noun = count === 1 ? "file" : "files";
   return (
@@ -30,7 +26,7 @@ function summaryValue(count) {
     noun +
     " loaded into this session context from " +
     CONFIG_NAME +
-    ". Use the file contents in the following File entries as context."
+    ". Use the file contents in this context."
   );
 }
 
@@ -40,17 +36,7 @@ function reportValue(count) {
   return "jpenv-agents: " + count + " " + noun + " loaded into context.";
 }
 
-// Check whether one instruction entry value fits the API limit.
-function fitsEntry(value) {
-  return textEncoder.encode(JSON.stringify(value)).length <= MAX_ENTRY_BYTES;
-}
-
-// Build the instruction entry value for one file part.
-function fileEntryValue(relativePath, content) {
-  return FILE_HEADER_PREFIX + relativePath + "\n\n" + content;
-}
-
-// Read the relative path from one file instruction entry.
+// Read the relative path from one legacy file instruction entry value.
 function fileEntryPath(value) {
   if (typeof value !== "string") {
     return undefined;
@@ -64,68 +50,19 @@ function fileEntryPath(value) {
   return relativePath || undefined;
 }
 
-// Split one file into instruction entry values that fit the API limit.
-function splitFileContent(relativePath, content) {
-  if (content.length === 0) {
-    return [fileEntryValue(relativePath, "")];
+// Build the context text for the loaded files not covered by legacy entries.
+function contextValue(files, covered) {
+  const included = [...files.entries()]
+    .filter(([relativePath]) => !covered.has(relativePath))
+    .sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0));
+  if (included.length === 0) {
+    return undefined;
   }
-  const parts = [];
-  let offset = 0;
-  while (offset < content.length) {
-    let low = offset + 1;
-    let high = Math.min(content.length, offset + MAX_ENTRY_BYTES);
-    let best = offset;
-    while (low <= high) {
-      const middle = Math.floor((low + high) / 2);
-      const candidate = fileEntryValue(relativePath, content.slice(offset, middle));
-      if (fitsEntry(candidate)) {
-        best = middle;
-        low = middle + 1;
-      } else {
-        high = middle - 1;
-      }
-    }
-    if (best <= offset) {
-      best = offset + 1;
-    }
-    if (best < content.length) {
-      const newline = content.lastIndexOf("\n", best - 1);
-      if (newline >= offset + Math.max(1, Math.floor((best - offset) / 2))) {
-        best = newline + 1;
-      }
-    }
-    if (best < content.length && best > offset + 1) {
-      const code = content.charCodeAt(best - 1);
-      if (code >= 0xd800 && code <= 0xdbff) {
-        best -= 1;
-      }
-    }
-    parts.push(fileEntryValue(relativePath, content.slice(offset, best)));
-    offset = best;
+  const lines = [summaryValue(files.size)];
+  for (const [relativePath, content] of included) {
+    lines.push("", FILE_HEADER_PREFIX + relativePath, "", content);
   }
-  return parts;
-}
-
-// Build a file entry key for one numeric index.
-function fileKey(number) {
-  return FILE_KEY_PREFIX + String(number).padStart(4, "0");
-}
-
-// Read the numeric index from one file entry key.
-function fileKeyNumber(key) {
-  const match = /^jpenv-agents\.(\d+)$/u.exec(key);
-  return match ? Number(match[1]) : undefined;
-}
-
-// Find a file entry key at or after one numeric index that no session entry uses.
-function nextFileKey(usedKeys, minimum) {
-  let number = minimum;
-  while (usedKeys.has(fileKey(number))) {
-    number += 1;
-  }
-  const key = fileKey(number);
-  usedKeys.add(key);
-  return key;
+  return lines.join("\n");
 }
 
 // Read the `all` and `root` pattern lists at the project root.
@@ -244,6 +181,29 @@ async function projectRoot(ctx, sessionID) {
   return process.cwd();
 }
 
+// Read the file paths that legacy instruction entries already carry.
+async function readLegacyPaths(ctx, sessionID) {
+  const covered = new Set();
+  try {
+    const entries = await ctx.session.instructions.entry.list({ sessionID });
+    if (!Array.isArray(entries)) {
+      return covered;
+    }
+    for (const entry of entries) {
+      if (entry.key === LEGACY_SUMMARY_KEY || !entry.key.startsWith(LEGACY_FILE_KEY_PREFIX)) {
+        continue;
+      }
+      const relativePath = fileEntryPath(entry.value);
+      if (relativePath) {
+        covered.add(relativePath);
+      }
+    }
+  } catch {
+    // Legacy entries are optional. A failure leaves the context empty.
+  }
+  return covered;
+}
+
 // Post one short chat report when the file count changes.
 async function publishReport(ctx, state, sessionID, count) {
   const text = reportValue(count);
@@ -277,45 +237,49 @@ function hideReports(event) {
   }
 }
 
-// Sync the session instruction entries with the matched and loaded files.
-async function syncSession(ctx, state, sessionID, root, matches) {
-  let entries;
-  try {
-    entries = await ctx.session.instructions.entry.list({ sessionID });
-  } catch {
+// Append the loaded files to the model system context.
+async function appendContext(ctx, state, event) {
+  let current = state.contexts.get(event.sessionID);
+  if (!current) {
+    try {
+      const root = await projectRoot(ctx, event.sessionID);
+      const contexts = await readContexts(root);
+      const combined = [...contexts.all, ...contexts.root];
+      if (!combined.length) {
+        return;
+      }
+      await enqueueSync(state, event.sessionID, async () => {
+        if (state.contexts.has(event.sessionID)) {
+          return;
+        }
+        const matches = await expandPatterns(combined, root);
+        await syncSession(ctx, state, event.sessionID, root, matches, false);
+      });
+      current = state.contexts.get(event.sessionID);
+    } catch {
+      return;
+    }
+  }
+  if (!current) {
     return;
   }
-  if (!Array.isArray(entries)) {
-    entries = [];
+  const text = contextValue(current.files, current.legacy);
+  if (!text) {
+    return;
   }
-  const existingValues = new Map();
-  const usedKeys = new Set();
-  const existingFiles = new Map();
-  const managedKeys = new Set();
-  for (const entry of entries) {
-    existingValues.set(entry.key, entry.value);
-    usedKeys.add(entry.key);
-    if (entry.key === SUMMARY_KEY) {
-      managedKeys.add(entry.key);
-      continue;
-    }
-    if (!entry.key.startsWith(FILE_KEY_PREFIX)) {
-      continue;
-    }
-    managedKeys.add(entry.key);
-    const relativePath = fileEntryPath(entry.value);
-    if (!relativePath) {
-      continue;
-    }
-    let keys = existingFiles.get(relativePath);
-    if (!keys) {
-      keys = [];
-      existingFiles.set(relativePath, keys);
-    }
-    keys.push(entry.key);
-  }
+  event.system.push({ type: "text", text });
+}
+
+// Sync the session context files with the matched and loaded files.
+async function syncSession(ctx, state, sessionID, root, matches, report = true) {
+  const legacy = await readLegacyPaths(ctx, sessionID);
+  const previous = state.contexts.get(sessionID);
+  const previousFiles = previous && previous.root === root ? previous.files : new Map();
   const candidates = new Map();
-  for (const relativePath of existingFiles.keys()) {
+  for (const relativePath of previousFiles.keys()) {
+    candidates.set(path.resolve(root, relativePath), relativePath);
+  }
+  for (const relativePath of legacy) {
     candidates.set(path.resolve(root, relativePath), relativePath);
   }
   for (const match of matches) {
@@ -324,7 +288,7 @@ async function syncSession(ctx, state, sessionID, root, matches) {
       candidates.set(absolutePath, path.relative(root, absolutePath));
     }
   }
-  const readable = [];
+  const files = new Map();
   const sortedCandidates = [...candidates.entries()].sort((left, right) =>
     left[1] < right[1] ? -1 : left[1] > right[1] ? 1 : 0,
   );
@@ -334,63 +298,15 @@ async function syncSession(ctx, state, sessionID, root, matches) {
         continue;
       }
       const content = await readFile(absolutePath, "utf8");
-      readable.push({ absolutePath, relativePath, content });
+      files.set(relativePath, content);
     } catch {
       // Missing or unreadable files leave the context.
     }
   }
-  const keepKeys = new Set();
-  for (const file of readable) {
-    const values = splitFileContent(file.relativePath, file.content);
-    const existingKeys = [...(existingFiles.get(file.relativePath) ?? [])].sort();
-    const highestExistingNumber = existingKeys.reduce((highest, key) => {
-      const number = fileKeyNumber(key);
-      return number === undefined ? highest : Math.max(highest, number);
-    }, 0);
-    for (let index = 0; index < values.length; index += 1) {
-      const key =
-        index < existingKeys.length ? existingKeys[index] : nextFileKey(usedKeys, highestExistingNumber + 1);
-      keepKeys.add(key);
-      if (existingValues.get(key) === values[index]) {
-        continue;
-      }
-      try {
-        await ctx.session.instructions.entry.put({
-          sessionID,
-          key,
-          value: values[index],
-        });
-      } catch {
-        // The context entry is best-effort. A failure never stops the session.
-      }
-    }
+  state.contexts.set(sessionID, { root, files, legacy });
+  if (report) {
+    await publishReport(ctx, state, sessionID, files.size);
   }
-  if (readable.length > 0) {
-    keepKeys.add(SUMMARY_KEY);
-    const value = summaryValue(readable.length);
-    if (existingValues.get(SUMMARY_KEY) !== value) {
-      try {
-        await ctx.session.instructions.entry.put({
-          sessionID,
-          key: SUMMARY_KEY,
-          value,
-        });
-      } catch {
-        // The context entry is best-effort. A failure never stops the session.
-      }
-    }
-  }
-  for (const key of managedKeys) {
-    if (keepKeys.has(key)) {
-      continue;
-    }
-    try {
-      await ctx.session.instructions.entry.remove({ sessionID, key });
-    } catch {
-      // The context entry is best-effort. A failure never stops the session.
-    }
-  }
-  await publishReport(ctx, state, sessionID, readable.length);
 }
 
 // Serialize syncs for one session so concurrent hooks do not race.
@@ -413,11 +329,16 @@ async function enqueueSync(state, sessionID, action) {
 export default {
   id: "jpenv-agents",
   setup: async (ctx) => {
-    const state = { pending: new Map(), reports: new Map() };
+    const state = { pending: new Map(), reports: new Map(), contexts: new Map() };
 
     // Keep report messages out of every model request kind.
     for (const hookName of ["context", "compaction", "generate", "title"]) {
       await ctx.session.hook(hookName, hideReports);
+    }
+
+    // Add the loaded files to each model request.
+    for (const hookName of ["context", "compaction", "generate"]) {
+      await ctx.session.hook(hookName, (event) => appendContext(ctx, state, event));
     }
 
     // Refresh the session context from the project context lists.
