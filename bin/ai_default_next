@@ -2,7 +2,7 @@
 set -euo pipefail
 trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 
-# This prints the default tracker reference for `/next`.
+# This prints the default tracker reference for `/find-next-action`.
 # Run it like `ai_default_next`.
 
 if [ $# -ne 0 ]; then

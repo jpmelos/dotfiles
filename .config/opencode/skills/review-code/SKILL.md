@@ -1,5 +1,5 @@
 ---
-name: Review
+name: Review code
 description: Review changes, pull requests, branches, git refs, or files.
 ---
 

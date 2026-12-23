@@ -1,5 +1,5 @@
 ---
-name: Plan change
+name: Plan implementation
 description: Plan a change with project study, clarification questions, and a detailed ticket plan.
 ---
 

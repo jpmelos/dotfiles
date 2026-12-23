@@ -1,5 +1,5 @@
 ---
-name: Rebase
+name: Continue rebase
 description: Resolve rebase conflicts and continue a rebase.
 ---
 

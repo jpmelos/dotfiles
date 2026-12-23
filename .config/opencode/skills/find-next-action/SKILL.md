@@ -1,5 +1,5 @@
 ---
-name: Next action
+name: Find next action
 description: Determine the next action for a tracker reference, issue, project, list, or pull request.
 ---
 

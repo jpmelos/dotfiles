@@ -1,5 +1,5 @@
 ---
-name: Split work
+name: Split into micro-commits
 description: Split a large body of work into smaller pieces, including micro-commits and pull requests.
 ---
 

@@ -1,5 +1,5 @@
 ---
-name: Start work
+name: Start implementation work
 description: Start the work requested by the user in the current directory, or in a new worktree when the user explicitly asks for one.
 ---
 
@@ -55,8 +55,8 @@ token, and the new agent invokes that command or skill first. Keep the rest of
 the requested work as the arguments of the command or skill. You can rephrase
 those arguments if that improves how they read. Do not put `Implement` before
 the token. For example, the requested work
-`/plan Plan the migration of the settings table.` starts the new agent with the
-`/plan` command, and the command receives
+`/plan-implementation Plan the migration of the settings table.` starts the new
+agent with the `/plan-implementation` command, and the command receives
 `Plan the migration of the settings table.` or a new version of those words.
 
 Otherwise, the prompt is one line: `Implement <task>.` Name the requested work
