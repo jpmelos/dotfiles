@@ -330,8 +330,11 @@
 # /
 # /   The launcher sets `OPENCODE_DISABLE_FFF=1` in the container, so
 # /   OpenCode searches with ripgrep. It mounts `bin/rg` at
-# /   `/usr/local/bin/rg`, before the image copy. The wrapper applies the
-# /   `jpenv-ripgreprc` file of the project to that search.
+# /   `/usr/local/bin/rg`, before the image copy. It mounts the
+# /   `.config/ripgrep` directory of the dotfiles repository at
+# /   `~/.config/ripgrep`, read-only. The wrapper applies the
+# /   `jpenv-ripgreprc` file of the project, or the `ripgreprc` file of
+# /   that directory, to that search.
 # /
 # / Security:
 # /   The container runs read-only, with an explicit list of mounts. This
@@ -2787,6 +2790,7 @@ def build_run_command(harness_args, run_config):
         *agent_binary_args(run_config.paths),
         *timezone_args(),
         *git_config_args(home),
+        *ripgrep_config_args(run_config.paths, home),
         *extra_volume_args(run_config),
         *terminal_args(run_config.harness_print_mode),
         *gateway_env_args(run_config),
@@ -3171,6 +3175,27 @@ def git_config_args(home):
     ]
 
 
+def ripgrep_config_args(paths, home):
+    # Mount the ripgrep options directory of the dotfiles repository at the
+    # default location that `bin/rg` reads when the project has no
+    # `jpenv-ripgreprc` file. Skip it when it is absent, so Docker does not
+    # create it on the host as a directory owned by `root`.
+    source_dir = os.path.join(
+        paths.resolved_dotfiles_dir, ".config", "ripgrep"
+    )
+    target_dir = f"{home}/.config/ripgrep"
+    if not os.path.isdir(source_dir):
+        log(
+            f"Warning: {source_dir} does not exist, "
+            "ripgrep options will not be available inside the container"
+        )
+        return []
+    return [
+        "--volume",
+        f"{os.path.realpath(source_dir)}:{target_dir}:ro",
+    ]
+
+
 @dataclass
 class ExtraVolume:
     # Resolved host source, normalized container target, read-only flag,
@@ -3337,12 +3362,14 @@ def check_add_volume_target(spec, target, paths, profile_paths):
     home = paths.home
     config_dir = f"{home}/.config/opencode"
     git_config_dir = f"{home}/.config/git"
+    ripgrep_config_dir = f"{home}/.config/ripgrep"
     reserved_targets = [
         os.path.normpath(paths.devel_dir),
         os.path.normpath(paths.dotfiles_dir),
         os.path.normpath(config_dir),
         os.path.normpath(profile_paths.profile_dir),
         os.path.normpath(git_config_dir),
+        os.path.normpath(ripgrep_config_dir),
         os.path.normpath(profile_paths.container_tmp_dir),
         os.path.normpath(profile_paths.container_pane_states_dir),
         os.path.normpath(f"/run/user/{os.getuid()}"),
