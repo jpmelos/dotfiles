@@ -261,6 +261,7 @@ __git_complete grb git_rebase
 __git_complete grbi git_rebase
 
 alias grs='g rs'
+alias grsh='g rsh'
 alias grso='g rso'
 alias grsho='g rsho'
 alias grsm='g rsm'
@@ -268,6 +269,7 @@ alias grshm='g rshm'
 alias grsu='g rsu'
 alias grshu='g rshu'
 __git_complete grs git_reset
+__git_complete grsh git_reset
 __git_complete grso git_reset
 __git_complete grsho git_reset
 __git_complete grsm git_reset

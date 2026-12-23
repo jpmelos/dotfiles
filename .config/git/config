@@ -193,6 +193,7 @@
 
     # rs = reset
     rs = reset
+    rsh = reset --hard
     rso = reset @{upstream}
     rsho = reset --hard @{upstream}
     # Reset to the first ancestor shared with main (local or remote), so the
