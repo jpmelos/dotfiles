@@ -4,12 +4,10 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND" >&2' ERR
 
 # Request the notification chime. The request is an empty file under the chime
 # directory of the tmux directory of the user. That directory is
-# `$TMUX_PANE_STATES_DIR` when set, and otherwise
 # `/tmp/tmux-pane-states-<user>`, named after the user. The AI launcher mounts
-# the directory of the host user into its containers at
-# `/run/tmux-pane-states-<user>` and sets the variable, because the container
-# user has another name. The `tmux_pane_state_sync` script picks the request up
-# and plays the sound on the host.
+# the directory of the host user at the same path and runs the container as a
+# user with the same name. The `tmux_pane_state_sync` script picks the request
+# up and plays the sound on the host.
 #
 # Each user has a directory of their own, so a request of one user never plays
 # on the tmux server of another. The directory sits right below `/tmp`, whose
@@ -40,7 +38,7 @@ if [ "$#" -ne 0 ]; then
     exit 1
 fi
 
-tmux_dir="${TMUX_PANE_STATES_DIR:-/tmp/tmux-pane-states-$(id -un)}"
+tmux_dir="/tmp/tmux-pane-states-$(id -un)"
 chime_dir="$tmux_dir/chime"
 # The directory of the user must stay private, and `mkdir -p` alone would
 # give it the mode of the umask, which can let the group write to it. The mode

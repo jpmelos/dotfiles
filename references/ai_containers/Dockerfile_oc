@@ -57,15 +57,23 @@ RUN npm install -g @marp-team/marp-cli
 
 # Define user and what `HOME` will be for the runtime. Build the image as the
 # same user that will run it. This avoids permission problems with mounts.
+# The user name matches the host user, so paths named after the user match.
 ARG UID
 ARG GID
 ARG HOME
-RUN test -n "${UID}" && test -n "${GID}" && test -n "${HOME}"
+ARG USERNAME
+RUN test -n "${UID}" && test -n "${GID}" && test -n "${HOME}" && \
+    test -n "${USERNAME}"
 ENV HOME="${HOME}"
 ENV PATH="${HOME}/.opencode/bin:${HOME}/.local/bin:${PATH}"
+# Some host user names fail the default checks of `useradd`, such as names
+# longer than 32 characters. `--badname` accepts the name of the host user.
 RUN mkdir -p "${HOME}/.local/bin" && chown -R "${UID}:${GID}" "${HOME}" && \
     (getent group "${GID}" || groupadd -g "${GID}" usergroup) && \
-    (getent passwd "${UID}" || useradd -u "${UID}" -g "${GID}" -d "${HOME}" user)
+    (getent passwd "${UID}" || \
+        useradd --badname -u "${UID}" -g "${GID}" -d "${HOME}" \
+            -- "${USERNAME}") && \
+    test "$(id -un "${UID}")" = "${USERNAME}"
 
 # Mark all Git projects inside `devel` as safe.
 RUN git config --system --add safe.directory "${HOME}/devel/*"
