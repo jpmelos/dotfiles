@@ -6,8 +6,23 @@
 // prompt expands the `all` and `root` lists from the project root. A file
 // tool expands the `all` list from the directory of that file and every
 // parent up to the project root.
+//
+// The plugin also links the `skills` and `commands` entries into the per-run
+// configuration copy at `~/.config/opencode`. OpenCode loads them with its
+// normal scanners. The links stay in the container copy and die with the run.
 
-import { readFile, stat } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  readFile,
+  readdir,
+  readlink,
+  stat,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 
 const CONFIG_NAME = "jpenv-agents.json";
@@ -15,6 +30,17 @@ const LEGACY_SUMMARY_KEY = "jpenv-agents";
 const LEGACY_FILE_KEY_PREFIX = "jpenv-agents.";
 const FILE_HEADER_PREFIX = "File: ";
 const REPORT_METADATA_KEY = "jpenv-agents.report";
+const LINK_MANIFEST_NAME = ".jpenv-agents-links.json";
+const SKILLS_DIR_NAME = "skills";
+const COMMANDS_DIR_NAME = "commands";
+const SKILL_SCAN_DEPTH = 6;
+const IGNORED_DIRECTORIES = new Set([
+  "node_modules",
+  ".git",
+  ".venv",
+  "venv",
+  "__pycache__",
+]);
 
 // Return the context header for one file count.
 function summaryValue(count) {
@@ -65,7 +91,7 @@ function contextValue(files, covered) {
   return lines.join("\n");
 }
 
-// Read the `all` and `root` pattern lists at the project root.
+// Read the `instructions` lists at the project root.
 async function readContexts(root) {
   const empty = { all: [], root: [] };
   let parsed;
@@ -77,14 +103,17 @@ async function readContexts(root) {
   if (parsed === null || typeof parsed !== "object") {
     return empty;
   }
-  const context = parsed.context;
-  if (Array.isArray(context)) {
-    return { all: cleanList(context), root: [] };
+  const instructions = parsed.instructions;
+  if (Array.isArray(instructions)) {
+    return { all: cleanList(instructions), root: [] };
   }
-  if (context === null || typeof context !== "object") {
+  if (instructions === null || typeof instructions !== "object") {
     return empty;
   }
-  return { all: cleanList(context.all), root: cleanList(context.root) };
+  return {
+    all: cleanList(instructions.all),
+    root: cleanList(instructions.root),
+  };
 }
 
 // Keep the non-empty string entries of one list.
@@ -95,8 +124,27 @@ function cleanList(value) {
   return value.filter((entry) => typeof entry === "string" && entry.length > 0);
 }
 
-// Expand patterns from one base directory into sorted file paths.
-async function expandPatterns(patterns, base) {
+// Read the `skills` and `commands` pattern lists at the project root.
+async function readTargetPatterns(root) {
+  const empty = { skills: [], commands: [] };
+  let parsed;
+  try {
+    parsed = JSON.parse(await readFile(path.join(root, CONFIG_NAME), "utf8"));
+  } catch {
+    return empty;
+  }
+  if (parsed === null || typeof parsed !== "object") {
+    return empty;
+  }
+  return {
+    skills: cleanList(parsed.skills),
+    commands: cleanList(parsed.commands),
+  };
+}
+
+// Expand patterns from one base directory into sorted file paths. Directories
+// also match when `includeDirectories` is true.
+async function expandPatterns(patterns, base, includeDirectories = false) {
   const found = new Set();
   const meta = /[*?{}[\]]/;
   const noBun = typeof Bun === "undefined" || Bun === null;
@@ -105,8 +153,9 @@ async function expandPatterns(patterns, base) {
     const target = path.isAbsolute(pattern) ? pattern : path.join(base, pattern);
     if (!meta.test(target)) {
       try {
-        if ((await stat(target)).isFile()) {
-          found.add(target);
+        const info = await stat(target);
+        if (info.isFile() || (includeDirectories && info.isDirectory())) {
+          found.add(path.resolve(target));
         }
       } catch {
         // Absent paths stay silent.
@@ -118,10 +167,14 @@ async function expandPatterns(patterns, base) {
     }
     try {
       const glob = new Bun.Glob(target);
-      for await (const match of glob.scan({ absolute: true })) {
+      const options = includeDirectories
+        ? { absolute: true, onlyFiles: false }
+        : { absolute: true };
+      for await (const match of glob.scan(options)) {
         try {
-          if ((await stat(match)).isFile()) {
-            found.add(match);
+          const info = await stat(match);
+          if (info.isFile() || (includeDirectories && info.isDirectory())) {
+            found.add(path.resolve(match));
           }
         } catch {
           // Absent matches stay silent.
@@ -165,6 +218,356 @@ async function expandPatternsChain(patterns, dirs) {
     }
   }
   return [...found].sort();
+}
+
+// Report a link warning without stopping the session.
+function warnAgent(message) {
+  console.warn("jpenv-agents: " + message);
+}
+
+// Tell whether a value is a plain JSON object.
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// Tell whether a manifest path stays below its destination root.
+function isSafeRelativePath(value) {
+  if (typeof value !== "string" || value.length === 0 || path.isAbsolute(value)) {
+    return false;
+  }
+  return value
+    .split("/")
+    .every((part) => part.length > 0 && part !== "." && part !== "..");
+}
+
+// Add one relative link target unless another source already owns the path.
+function addDesiredLink(links, relativePath, target) {
+  if (!isSafeRelativePath(relativePath)) {
+    return;
+  }
+  const previous = links[relativePath];
+  if (previous === target) {
+    return;
+  }
+  if (previous !== undefined) {
+    warnAgent(
+      `more than one source maps to ${relativePath}, keeping ${previous}`,
+    );
+    return;
+  }
+  links[relativePath] = target;
+}
+
+// Collect skill directories and flat `.md` skills below one directory.
+async function collectSkillsUnder(directory, links) {
+  const queue = [{ directory, depth: 0 }];
+  for (const item of queue) {
+    let entries;
+    try {
+      entries = await readdir(item.directory, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    const children = [];
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || IGNORED_DIRECTORIES.has(entry.name)) {
+        continue;
+      }
+      const childPath = path.join(item.directory, entry.name);
+      try {
+        children.push({
+          name: entry.name,
+          path: childPath,
+          info: await stat(childPath),
+        });
+      } catch {
+        // Missing or unreadable entries stay silent.
+      }
+    }
+    const skillFile = children.find(
+      (child) => child.name === "SKILL.md" && child.info.isFile(),
+    );
+    if (skillFile) {
+      addDesiredLink(links, path.basename(item.directory), item.directory);
+      continue;
+    }
+    if (item.depth === 0) {
+      for (const child of children) {
+        if (child.info.isFile() && child.name.endsWith(".md")) {
+          addDesiredLink(links, child.name, child.path);
+        }
+      }
+    }
+    if (item.depth >= SKILL_SCAN_DEPTH) {
+      continue;
+    }
+    for (const child of children) {
+      if (child.info.isDirectory()) {
+        queue.push({ directory: child.path, depth: item.depth + 1 });
+      }
+    }
+  }
+}
+
+// Collect one relative link for each skill target.
+async function collectSkillLinks(patterns, root, links) {
+  const targets = await expandPatterns(patterns, root, true);
+  for (const target of targets) {
+    let info;
+    try {
+      info = await stat(target);
+    } catch {
+      continue;
+    }
+    if (info.isFile()) {
+      const name = path.basename(target);
+      if (name === "SKILL.md") {
+        const directory = path.dirname(target);
+        addDesiredLink(links, path.basename(directory), directory);
+      } else if (name.endsWith(".md")) {
+        addDesiredLink(links, name, target);
+      }
+      continue;
+    }
+    if (info.isDirectory()) {
+      await collectSkillsUnder(target, links);
+    }
+  }
+}
+
+// Collect command files below one directory with their relative names.
+async function collectCommandsUnder(directory, relativeDirectory, links) {
+  let entries;
+  try {
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  entries.sort((left, right) => left.name.localeCompare(right.name));
+  for (const entry of entries) {
+    if (entry.name.startsWith(".") || IGNORED_DIRECTORIES.has(entry.name)) {
+      continue;
+    }
+    const childPath = path.join(directory, entry.name);
+    let info;
+    try {
+      info = await stat(childPath);
+    } catch {
+      continue;
+    }
+    const relativePath = relativeDirectory
+      ? relativeDirectory + "/" + entry.name
+      : entry.name;
+    if (info.isDirectory()) {
+      await collectCommandsUnder(childPath, relativePath, links);
+    } else if (info.isFile() && entry.name.endsWith(".md")) {
+      addDesiredLink(links, relativePath, childPath);
+    }
+  }
+}
+
+// Collect one relative link for each command target.
+async function collectCommandLinks(patterns, root, links) {
+  const targets = await expandPatterns(patterns, root, true);
+  for (const target of targets) {
+    let info;
+    try {
+      info = await stat(target);
+    } catch {
+      continue;
+    }
+    if (info.isFile()) {
+      if (target.endsWith(".md")) {
+        addDesiredLink(links, path.basename(target), target);
+      }
+      continue;
+    }
+    if (info.isDirectory()) {
+      await collectCommandsUnder(target, "", links);
+    }
+  }
+}
+
+// Keep only valid link entries from one manifest section.
+function cleanLinkMap(value) {
+  const result = {};
+  if (!isPlainObject(value)) {
+    return result;
+  }
+  for (const [relativePath, target] of Object.entries(value)) {
+    if (
+      isSafeRelativePath(relativePath) &&
+      typeof target === "string" &&
+      target.length > 0
+    ) {
+      result[relativePath] = target;
+    }
+  }
+  return result;
+}
+
+// Read the links that an earlier sync created in this container copy.
+async function readLinkManifest(filepath) {
+  let parsed;
+  try {
+    parsed = JSON.parse(await readFile(filepath, "utf8"));
+  } catch {
+    return { skills: {}, commands: {} };
+  }
+  if (!isPlainObject(parsed)) {
+    return { skills: {}, commands: {} };
+  }
+  return {
+    skills: cleanLinkMap(parsed.skills),
+    commands: cleanLinkMap(parsed.commands),
+  };
+}
+
+// Return the path of one manifest entry below a destination root.
+function linkPath(root, relativePath) {
+  return path.join(root, ...relativePath.split("/"));
+}
+
+// Remove one link only when it still points to the expected target.
+async function removeOwnedLink(filepath, target) {
+  try {
+    const info = await lstat(filepath);
+    if (!info.isSymbolicLink()) {
+      return;
+    }
+    if ((await readlink(filepath)) !== target) {
+      return;
+    }
+    await unlink(filepath);
+  } catch {
+    // Missing links need no removal.
+  }
+}
+
+// Create or keep one link that the manifest owns.
+async function ensureOwnedLink(root, relativePath, target, previousTarget) {
+  const destination = linkPath(root, relativePath);
+  if (path.resolve(destination) === path.resolve(target)) {
+    warnAgent(`cannot link ${relativePath} to itself`);
+    return false;
+  }
+  try {
+    const info = await lstat(destination);
+    if (info.isSymbolicLink()) {
+      const current = await readlink(destination);
+      if (current === target && previousTarget === target) {
+        return true;
+      }
+      if (previousTarget === current) {
+        await unlink(destination);
+      } else {
+        warnAgent(
+          `skip ${relativePath}, because ${destination} is another link`,
+        );
+        return false;
+      }
+    } else {
+      warnAgent(`skip ${relativePath}, because ${destination} exists`);
+      return false;
+    }
+  } catch (error) {
+    if (!error || error.code !== "ENOENT") {
+      warnAgent(`skip ${relativePath}, cannot read ${destination}`);
+      return false;
+    }
+  }
+  try {
+    await mkdir(path.dirname(destination), { recursive: true });
+    await symlink(target, destination);
+    return true;
+  } catch {
+    warnAgent(`cannot link ${relativePath} to ${target}`);
+    return false;
+  }
+}
+
+// Write the manifest only when its content changes.
+async function saveLinkManifest(filepath, manifest) {
+  const content = JSON.stringify(manifest, null, 2) + "\n";
+  let current;
+  try {
+    current = await readFile(filepath, "utf8");
+  } catch {
+    current = undefined;
+  }
+  if (current === content) {
+    return;
+  }
+  const empty =
+    Object.keys(manifest.skills).length === 0 &&
+    Object.keys(manifest.commands).length === 0;
+  if (current === undefined && empty) {
+    return;
+  }
+  try {
+    await writeFile(filepath, content, "utf8");
+  } catch {
+    warnAgent(`cannot write link manifest ${filepath}`);
+  }
+}
+
+// Link the selected skills and commands into the per-run config copy.
+async function reconcileAgentTargets(root) {
+  const configRoot = path.join(
+    process.env.HOME || homedir(),
+    ".config",
+    "opencode",
+  );
+  const manifestPath = path.join(configRoot, LINK_MANIFEST_NAME);
+  const previous = await readLinkManifest(manifestPath);
+  const patterns = await readTargetPatterns(root);
+  const desired = { skills: {}, commands: {} };
+  await collectSkillLinks(patterns.skills, root, desired.skills);
+  await collectCommandLinks(patterns.commands, root, desired.commands);
+  const roots = {
+    skills: path.join(configRoot, SKILLS_DIR_NAME),
+    commands: path.join(configRoot, COMMANDS_DIR_NAME),
+  };
+  const actual = { skills: {}, commands: {} };
+  for (const kind of ["skills", "commands"]) {
+    const destinationRoot = roots[kind];
+    for (const [relativePath, target] of Object.entries(previous[kind])) {
+      if (desired[kind][relativePath] === target) {
+        continue;
+      }
+      await removeOwnedLink(
+        linkPath(destinationRoot, relativePath),
+        target,
+      );
+    }
+    const entries = Object.entries(desired[kind]).sort(([left], [right]) =>
+      left.localeCompare(right),
+    );
+    for (const [relativePath, target] of entries) {
+      const keep = await ensureOwnedLink(
+        destinationRoot,
+        relativePath,
+        target,
+        previous[kind][relativePath],
+      );
+      if (keep) {
+        actual[kind][relativePath] = target;
+      }
+    }
+  }
+  await saveLinkManifest(manifestPath, actual);
+}
+
+// Serialize target link syncs for one plugin instance.
+async function enqueueTargetSync(state, action) {
+  const previous = state.targetPending ?? Promise.resolve();
+  const next = previous
+    .catch(() => {})
+    .then(action)
+    .catch(() => {});
+  state.targetPending = next;
+  await next;
 }
 
 // Resolve the project root for one session.
@@ -329,7 +732,12 @@ async function enqueueSync(state, sessionID, action) {
 export default {
   id: "jpenv-agents",
   setup: async (ctx) => {
-    const state = { pending: new Map(), reports: new Map(), contexts: new Map() };
+    const state = {
+      pending: new Map(),
+      reports: new Map(),
+      contexts: new Map(),
+      targetPending: Promise.resolve(),
+    };
 
     // Keep report messages out of every model request kind.
     for (const hookName of ["context", "compaction", "generate", "title"]) {
@@ -346,6 +754,7 @@ export default {
       try {
         const sessionID = event.sessionID;
         const root = await projectRoot(ctx, sessionID);
+        await enqueueTargetSync(state, () => reconcileAgentTargets(root));
         const contexts = await readContexts(root);
         const combined = [...contexts.all, ...contexts.root];
         if (!combined.length) {
@@ -390,5 +799,16 @@ export default {
         // Instruction loading is best-effort. A failure never stops the session.
       }
     });
+
+    try {
+      const directory = ctx.location && ctx.location.directory;
+      const root =
+        typeof directory === "string" && directory
+          ? directory
+          : process.cwd();
+      await enqueueTargetSync(state, () => reconcileAgentTargets(root));
+    } catch {
+      // Target link loading is best-effort. A failure never stops the session.
+    }
   },
 };
